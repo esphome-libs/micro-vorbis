@@ -36,12 +36,9 @@
 /* Override ogg allocation macros with ESP32 PSRAM-aware versions (no-op on host) */
 #include "custom_allocator.h"
 
-/* Host builds: codebook allocators fall back to standard malloc/calloc */
+/* Host builds: the codebook allocator falls back to standard malloc */
 #ifndef _ogg_codebook_malloc
 #define _ogg_codebook_malloc _ogg_malloc
-#endif
-#ifndef _ogg_codebook_calloc
-#define _ogg_codebook_calloc _ogg_calloc
 #endif
 
 #ifndef _V_IFDEFJAIL_H_

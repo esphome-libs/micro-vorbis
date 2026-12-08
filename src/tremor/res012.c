@@ -37,24 +37,18 @@
 #include "block.h"
 
 void res0_free_info(vorbis_info_residue *i){
-  vorbis_info_residue0 *info=(vorbis_info_residue0 *)i;
-  if(info){
-    /* the struct is calloc'd, so these are NULL until res0_unpack
-       allocates them; safe on partially-initialized structs */
-    _ogg_free(info->secondstages);
-    _ogg_free(info->booklist);
-    _ogg_free(info->stagemasks);
-    _ogg_free(info->stagebooks);
-    memset(info,0,sizeof(*info));
-    _ogg_free(info);
-  }
+  /* microVorbis: the info struct and its arrays live in the vorbis_info's
+     setup heap (_vorbis_info_alloc), released with it by vorbis_info_clear /
+     vorbis_info_clear_retain. Nothing to free here; the slot is kept so the
+     vtable matches upstream. */
+  (void)i;
 }
 
 void res0_free_look(vorbis_look_residue *i){
   /* microVorbis: no look struct - res0_look() returns the vorbis_info_residue0
      pointer directly (its stagemasks/stagebooks/stages, built in res0_unpack,
      are the only decode-time state residue needs). Nothing to free here; the
-     info struct is owned by res0_free_info via codec_setup_info. */
+     info struct lives in the vorbis_info's setup heap. */
   (void)i;
 }
 
@@ -70,7 +64,7 @@ static int icount(unsigned int v){
 /* vorbis_info is for range checking */
 vorbis_info_residue *res0_unpack(vorbis_info *vi,oggpack_buffer *opb){
   int j,acc=0;
-  vorbis_info_residue0 *info=(vorbis_info_residue0 *)_ogg_calloc(1,sizeof(*info));
+  vorbis_info_residue0 *info=(vorbis_info_residue0 *)_vorbis_info_calloc(vi,1,sizeof(*info));
   codec_setup_info     *ci=(codec_setup_info *)vi->codec_setup;
 
   if(!info)goto errout;
@@ -85,7 +79,7 @@ vorbis_info_residue *res0_unpack(vorbis_info *vi,oggpack_buffer *opb){
 
   if(info->partitions<1 || info->partitions>VIR_PARTS)goto errout;
   info->secondstages=(int *)
-    _ogg_malloc(info->partitions*sizeof(*info->secondstages));
+    _vorbis_info_alloc(vi,info->partitions*(long)sizeof(*info->secondstages));
   if(!info->secondstages)goto errout;
 
   for(j=0;j<info->partitions;j++){
@@ -106,7 +100,7 @@ vorbis_info_residue *res0_unpack(vorbis_info *vi,oggpack_buffer *opb){
      partition, partitions<=VIR_PARTS); check anyway so the allocation size
      can never outrun the cap */
   if(acc<0 || acc>VIR_BOOKS)goto errout;
-  info->booklist=(int *)_ogg_malloc((acc?acc:1)*sizeof(*info->booklist));
+  info->booklist=(int *)_vorbis_info_alloc(vi,(acc?acc:1)*(long)sizeof(*info->booklist));
   if(!info->booklist)goto errout;
   for(j=0;j<acc;j++){
     int book=oggpack_read(opb,8);
@@ -128,10 +122,10 @@ vorbis_info_residue *res0_unpack(vorbis_info *vi,oggpack_buffer *opb){
   {
     int k,bookidx=0;
     info->stagemasks=(unsigned char *)
-      _ogg_malloc(info->partitions*sizeof(*info->stagemasks));
+      _vorbis_info_alloc(vi,info->partitions*(long)sizeof(*info->stagemasks));
     if(!info->stagemasks)goto errout;
     info->stagebooks=(unsigned char *)
-      _ogg_malloc(info->partitions*8*sizeof(*info->stagebooks));
+      _vorbis_info_alloc(vi,info->partitions*8*(long)sizeof(*info->stagebooks));
     if(!info->stagebooks)goto errout;
 
     for(j=0;j<info->partitions;j++){
@@ -168,7 +162,6 @@ vorbis_info_residue *res0_unpack(vorbis_info *vi,oggpack_buffer *opb){
 
   return(info);
  errout:
-  res0_free_info(info);
   return(NULL);
 }
 

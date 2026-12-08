@@ -48,6 +48,22 @@ static inline void vorbis_keep_set(unsigned char *m,int ch){
   m[ch>>3]=(unsigned char)(m[ch>>3]|(1u<<(ch&7)));
 }
 
+/* microVorbis: a bump heap holding one stream's parsed setup (see info.c).
+   Allocations are never freed one by one: vorbis_info_clear frees the heap.
+   vorbis_info_clear_retain keeps its chunk for the next stream when every
+   allocation fit it; otherwise it frees the chunk and the extra blocks and
+   records `want`, so the next stream allocates one chunk of that size. */
+typedef struct vorbis_info_heap{
+  void *chunk;       /* reusable block allocations are bumped from, or NULL */
+  long  chunk_size;
+  long  chunk_used;
+  void *extra;       /* allocations that did not fit the chunk, each its own
+                        heap block, linked; NULL when none */
+  long  used;        /* bytes handed out since the last clear */
+  long  want;        /* chunk size the next stream allocates on first use:
+                        what the last stream that overflowed used in all */
+} vorbis_info_heap;
+
 typedef struct vorbis_info{
   int version;
   int channels;
@@ -94,6 +110,15 @@ typedef struct vorbis_info{
   long  book_scratch_hint;
   long  book_scratch_peak;  /* most scratch needed so far in this header */
   int   book_scratch_lent;  /* book_scratch is the lent buffer */
+
+  /* microVorbis: everything the headers parse into lives in these two heaps:
+     info_heap holds codec_setup and the mode/mapping/floor/residue structs
+     (general placement policy), book_heap holds the codebook array and its
+     decode tables (codebook placement policy, internal RAM by default). Both
+     survive vorbis_info_clear_retain, so a later stream that fits them
+     allocates nothing. */
+  vorbis_info_heap info_heap;
+  vorbis_info_heap book_heap;
 } vorbis_info;
 
 /* vorbis_dsp_state buffers the current vorbis audio
@@ -206,9 +231,9 @@ typedef struct vorbis_block{
 /* Vorbis PRIMITIVES: general ***************************************/
 
 /* microVorbis: vorbis_info_init takes a zeroed vorbis_info or one left by
-   vorbis_info_clear or vorbis_info_clear_retain. The _retain clear frees the
-   stream's setup but keeps what the next stream can reuse (the codebook
-   scratch size hint); the plain clear frees everything. */
+   vorbis_info_clear or vorbis_info_clear_retain. The _retain clear drops the
+   stream's setup but keeps what the next stream can reuse (the setup heaps
+   and the codebook scratch size); the plain clear frees everything. */
 extern void     vorbis_info_init(vorbis_info *vi);
 extern void     vorbis_info_clear(vorbis_info *vi);
 extern void     vorbis_info_clear_retain(vorbis_info *vi);

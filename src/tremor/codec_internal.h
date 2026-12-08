@@ -32,6 +32,16 @@
 
 #define VI_SETUP_MAX 64  /* modes/maps/times/floors/residues: 6-bit read +1 */
 
+/* microVorbis: allocate parsed setup from vi's heaps (info.c). info_alloc
+   serves codec_setup and the mode/mapping/floor/residue structs; book_alloc
+   serves the codebook array and decode tables. The calloc forms zero the
+   memory (a reused heap is not zeroed). All return NULL on failure, and
+   nothing they return is freed on its own: see vorbis_info_heap. */
+extern void *_vorbis_info_alloc(vorbis_info *vi,long bytes);
+extern void *_vorbis_info_calloc(vorbis_info *vi,long count,long size);
+extern void *_vorbis_book_alloc(vorbis_info *vi,long bytes);
+extern void *_vorbis_book_calloc(vorbis_info *vi,long count,long size);
+
 typedef void vorbis_look_mapping;
 typedef void vorbis_look_floor;
 typedef void vorbis_look_residue;
@@ -89,7 +99,7 @@ typedef struct codec_setup_info {
   /* microVorbis: these were fixed [64] tables (the 6-bit-count spec max);
      they are now heap-allocated by _vorbis_unpack_books to the parsed
      counts above. Each count is set only after its table(s) are allocated,
-     so vorbis_info_clear's count-bounded loops never index a NULL table.
+     so a nonzero count always has its tables.
      VI_SETUP_MAX caps every allocation at the old fixed size. */
   vorbis_info_mode      **mode_param;     /* [modes] */
   int                    *map_type;       /* [maps] */

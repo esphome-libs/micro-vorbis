@@ -505,63 +505,69 @@ static TremorAllocs count_tremor_allocs(OggVorbisDecoder& dec, const char* file,
 }
 
 static bool test_reset_arena_allocations() {
-    // Tremor allocates the same way every time it decodes a given file, so the counts
-    // show what reset() kept:
-    // - The block and DSP arenas: a stream that fits both kept arenas leaves exactly two
-    //   fewer persistent allocations than on a fresh decoder, and a stream that outgrows
-    //   both leaves the same number.
-    // - The codebook scratch: unpacking a stream's codebooks borrows the kept DSP arena
-    //   when it is big enough, and otherwise allocates the scratch once, at the size kept
-    //   from earlier streams. Either way it is the only transient allocation.
-    // The files are in order of increasing block and DSP arena size.
+    // reset() keeps every reusable Tremor allocation: the block and DSP arenas, the
+    // setup and codebook heaps, and the codebook scratch size. Each grows only when a
+    // stream needs more, so once a decoder has seen a set of streams, decoding any of
+    // them again allocates nothing that outlives the decode. Its codebooks are unpacked
+    // in the kept DSP arena when that is big enough, so then nothing is allocated at all.
     const char* const files[] = {"mono_44100.ogg", "stereo_44100.ogg", "surround51_48000.ogg",
-                                 "surround71_48000.ogg"};
+                                 "surround71_48000.ogg", "stereo_8000.ogg"};
     const size_t n = sizeof(files) / sizeof(files[0]);
     bool ok = false;
 
-    TremorAllocs fresh[n];
+    // A fresh decoder allocates what each stream needs to keep, plus the scratch
     for (size_t i = 0; i < n; i++) {
         OggVorbisDecoder dec;
-        fresh[i] = count_tremor_allocs(dec, files[i], ok);
+        const TremorAllocs fresh = count_tremor_allocs(dec, files[i], ok);
         CHECK(ok);
-        CHECK(fresh[i].transient >= 1);
+        CHECK(fresh.persistent >= 4);
+        CHECK(fresh.transient >= 1);
     }
 
     const long live_before = g_tremor_live;
     {
         OggVorbisDecoder dec;
-        // Growing: each stream outgrows both arenas, so reset() kept nothing it can use
-        for (size_t i = 0; i < n; i++) {
-            dec.reset();
-            CHECK_EQ(count_tremor_allocs(dec, files[i], ok).persistent, fresh[i].persistent);
-            CHECK(ok);
+        // Two rounds let every kept allocation reach the size the largest stream needs
+        // (a heap that outgrew its chunk is merged into one chunk on the next reset())
+        for (int round = 0; round < 2; round++) {
+            for (size_t i = 0; i < n; i++) {
+                dec.reset();
+                count_tremor_allocs(dec, files[i], ok);
+                CHECK(ok);
+            }
         }
-        // Same size or shrinking: every stream fits the 7.1 arenas, so neither is
-        // allocated, and every stream's codebook scratch fits the kept DSP arena
+        // Every stream now fits what is kept, and every stream's codebook scratch fits
+        // the kept DSP arena
         for (size_t i = n; i-- > 0;) {
             dec.reset();
             const TremorAllocs warm = count_tremor_allocs(dec, files[i], ok);
             CHECK(ok);
-            CHECK_EQ(warm.persistent, fresh[i].persistent - 2);
+            CHECK_EQ(warm.persistent, 0);
             CHECK_EQ(warm.transient, 0);
         }
-        // After reset() only the two kept arenas remain
+        // After reset() only the kept allocations remain: the block and DSP arenas and
+        // one chunk each for the setup and codebook heaps
         dec.reset();
-        CHECK_EQ(g_tremor_live, live_before + 2);
+        CHECK_EQ(g_tremor_live, live_before + 4);
     }
-    // Destroying the decoder frees everything Tremor allocated, the kept arenas included
+    // Destroying the decoder frees everything Tremor allocated, the kept buffers included
     CHECK_EQ(g_tremor_live, live_before);
 
     // stereo_8000.ogg's codebooks need more scratch than its DSP arena holds, so a
-    // repeated decode falls back to one heap scratch, allocated once at the kept size
+    // repeated decode falls back to one heap scratch, allocated once at the kept size.
+    // (Its second decode still merges the setup heaps; the third allocates nothing
+    // else.)
     {
         OggVorbisDecoder dec;
-        const TremorAllocs first = count_tremor_allocs(dec, "stereo_8000.ogg", ok);
-        CHECK(ok);
+        for (int round = 0; round < 2; round++) {
+            dec.reset();
+            count_tremor_allocs(dec, "stereo_8000.ogg", ok);
+            CHECK(ok);
+        }
         dec.reset();
         const TremorAllocs warm = count_tremor_allocs(dec, "stereo_8000.ogg", ok);
         CHECK(ok);
-        CHECK_EQ(warm.persistent, first.persistent - 2);
+        CHECK_EQ(warm.persistent, 0);
         CHECK_EQ(warm.transient, 1);
     }
     CHECK_EQ(g_tremor_live, live_before);

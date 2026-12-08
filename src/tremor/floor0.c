@@ -301,11 +301,11 @@ static void vorbis_lsp_to_curve(ogg_int32_t *curve,int *map,int n,int ln,
 /*************** vorbis decode glue ************/
 
 static void floor0_free_info(vorbis_info_floor *i){
-  vorbis_info_floor0 *info=(vorbis_info_floor0 *)i;
-  if(info){
-    memset(info,0,sizeof(*info));
-    _ogg_free(info);
-  }
+  /* microVorbis: the info struct and its arrays live in the vorbis_info's
+     setup heap (_vorbis_info_alloc), released with it by vorbis_info_clear /
+     vorbis_info_clear_retain. Nothing to free here; the slot is kept so the
+     vtable matches upstream. */
+  (void)i;
 }
 
 static void floor0_free_look(vorbis_look_floor *i){
@@ -319,7 +319,8 @@ static vorbis_info_floor *floor0_unpack (vorbis_info *vi,oggpack_buffer *opb){
   codec_setup_info     *ci=(codec_setup_info *)vi->codec_setup;
   int j;
 
-  vorbis_info_floor0 *info=(vorbis_info_floor0 *)_ogg_malloc(sizeof(*info));
+  vorbis_info_floor0 *info=(vorbis_info_floor0 *)
+    _vorbis_info_calloc(vi,1,sizeof(*info));
   if(!info)return(NULL);
   info->order=oggpack_read(opb,8);
   info->rate=oggpack_read(opb,16);
@@ -343,7 +344,6 @@ static vorbis_info_floor *floor0_unpack (vorbis_info *vi,oggpack_buffer *opb){
   return(info);
 
  err_out:
-  floor0_free_info(info);
   return(NULL);
 }
 

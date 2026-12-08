@@ -322,12 +322,11 @@ OggVorbisDecoder::~OggVorbisDecoder() {
 }
 
 void OggVorbisDecoder::reset() {
-    // Clear Tremor decode state but keep the block and DSP arena allocations: the next
-    // stream's vorbis_block_init()/vorbis_synthesis_init_ex() reuse them when they are
-    // large enough and replace them otherwise. vorbis_info's setup structs and codebook
-    // tables are freed, since they are rebuilt from the next stream's setup header; it
-    // keeps the codebook scratch size so the next stream allocates that once. The
-    // demuxer and its buffer are kept as well (reset below).
+    // Clear Tremor decode state but keep its reusable allocations: the block and DSP
+    // arenas, which the next stream's vorbis_block_init()/vorbis_synthesis_init_ex()
+    // reuse when they are large enough and replace otherwise, and vorbis_info's setup
+    // heaps and codebook scratch size, which the next stream's headers reuse the same
+    // way. The demuxer and its buffer are kept as well (reset below).
     //
     // After a failed stream (see release_on_reset_) everything Tremor holds is freed
     // instead, so the next stream starts from a fresh decoder's memory.

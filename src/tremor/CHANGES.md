@@ -193,11 +193,12 @@ commits `28965ede` and `a629068d`):
   per-dimension loop with pre-typed pointers, and the `dec_type 3` path uses
   typed pointer arithmetic instead of `void *` arithmetic.
 - **Codebook-specific memory placement**: `book_param`, `dec_table`, and
-  `q_val` are allocated through `_ogg_codebook_malloc`/`_ogg_codebook_calloc`,
-  which on ESP-IDF carry a separate Kconfig placement policy defaulting to
-  prefer-internal RAM (decode tables are accessed with random-access patterns
-  on the hot path). Host builds map them to `_ogg_malloc`/`_ogg_calloc` in
-  `os.h`.
+  `q_val` come from the `vorbis_info` book heap (see Setup heaps below),
+  whose blocks are allocated through `_ogg_codebook_malloc`, which on ESP-IDF
+  carries a separate Kconfig placement policy defaulting to prefer-internal
+  RAM (decode tables are accessed with random-access patterns on the hot
+  path). Host builds map it to `_ogg_malloc` in `os.h`. `vorbis_book_clear`
+  only resets the struct.
 
 ## Synthesis / MDCT Subsystem (from the lowmem branch)
 
@@ -275,9 +276,9 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   `heap_caps_*` (`heap_caps_malloc_prefer` / `calloc_prefer` /
   `realloc_prefer` for the prefer modes, plain `heap_caps_malloc` / `calloc`
   / `realloc` for the strict modes) under a Kconfig policy: prefer PSRAM,
-  prefer internal, PSRAM-only, or internal-only. A second pair,
-  `_ogg_codebook_malloc` / `_ogg_codebook_calloc`, carries an independent
-  policy for codebook tables (default: prefer internal). Non-ESP-IDF builds
+  prefer internal, PSRAM-only, or internal-only. `_ogg_codebook_malloc`
+  carries an independent policy for codebook tables (default: prefer
+  internal); the book heap allocates its blocks through it. Non-ESP-IDF builds
   use plain `malloc` / `free`. `os.h` includes the header so the overrides
   apply project-wide.
 - **Block arena in `vorbis_block`** (`block.{c,h}`, `ivorbiscodec.h`):
@@ -336,6 +337,27 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
     keeps the arena; `_vds_init` reuses a kept arena that is large enough and
     frees and replaces a smaller one, so `vorbis_synthesis_init_ex` requires a
     zeroed or cleared `vorbis_dsp_state`.
+- **Setup heaps in `vorbis_info`** (`ivorbiscodec.h`, `info.c`,
+  `codec_internal.h`, `codebook.c`, `floor0.c`, `floor1.c`, `res012.c`,
+  `mapping0.c`): everything the headers parse into comes from two bump heaps
+  instead of individual allocations. `info_heap` serves `codec_setup` and
+  the mode, mapping, floor, and residue structs and arrays
+  (`_vorbis_info_alloc`/`_calloc`, general placement); `book_heap` serves
+  `book_param`, `dec_table`, and `q_val` (`_vorbis_book_alloc`/`_calloc`,
+  codebook placement). The setup size is not known before the header is
+  parsed, so an allocation bumps the heap's chunk when it fits and otherwise
+  gets its own block of exactly its size. Nothing is freed on its own:
+  `vorbis_info_clear` frees the chunk and blocks, and
+  `vorbis_info_clear_retain` keeps the chunk if every allocation fit it, or
+  else frees everything and has the next stream allocate one chunk of the
+  total the last stream used. The first stream therefore allocates about as
+  master would; a later stream whose setup fits the kept chunks allocates
+  nothing (a stream decoded repeatedly gets there on its third decode: the
+  second allocates the merged chunks). The calloc forms zero the memory, since a reused chunk is not
+  zeroed. The backends' `free_info` hooks are no-ops, kept so the vtables
+  match upstream, and `vorbis_info_clear` no longer walks the setup tables.
+  `vorbis_info_init` keeps the heaps (and allocates `codec_setup` from
+  `info_heap`), so it needs a zeroed or cleared `vorbis_info`.
 - **No look layer for residue, floor1, or mapping0** (`backends.h`,
   `res012.c`, `floor1.c`, `mapping0.c`): every decode-time precompute lives
   in the parsed setup struct, built at unpack (lowmem's approach, written
@@ -344,8 +366,8 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   return `0` (mapping0's is the per-submap sum of the floor/residue
   callbacks, nonzero only for a floor0 submap).
   - `vorbis_info_residue0` carries `stagemasks`/`stagebooks`/`stages`,
-    heap-allocated in `res0_unpack` to `partitions`/`partitions*8` and freed
-    by `res0_free_info`. `_01inverse`/`res2_inverse` (master's per-type
+    allocated in `res0_unpack` from the setup heap to
+    `partitions`/`partitions*8`. `_01inverse`/`res2_inverse` (master's per-type
     split, not lowmem's single `res_inverse`) decode each partition
     codeword's class indices arithmetically: the phrasebook entry is split
     into `partitions_per_word` digits, most-significant first, by successive
@@ -355,7 +377,7 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
     `< partitions`, which `stagemasks`/`stagebooks` are sized for.
   - `vorbis_info_floor1` carries `posts`, `forward_index`, `hineighbor`,
     `loneighbor` as `unsigned char` arrays (every index is `< posts <= 65`),
-    heap-allocated in `floor1_unpack` and freed by `floor1_free_info`.
+    allocated in `floor1_unpack` from the setup heap.
     `forward_index` is filled inside the postlist duplicate-value check,
     reusing its `sortpointer` sort. `quant_q` is a static table
     (`floor1_quant_q[4]`, indexed by `mult`) read in `floor1_inverse1`.
@@ -377,8 +399,8 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
     `map_type`, `map_param`, `time_type`, `floor_type`, `floor_param`,
     `residue_type`, `residue_param` are allocated by `_vorbis_unpack_books`
     to `modes`/`maps`/`times`/`floors`/`residues` (cap `VI_SETUP_MAX`, 64).
-    Each count is published to `ci` only after its table(s) are calloc'd, so
-    `vorbis_info_clear`'s count-bounded free loops never index a NULL table.
+    Each count is published to `ci` only after its table(s) are allocated
+    zeroed, so a nonzero count always has its tables.
     Because an audio packet's `mode` field is read with `ilog(modes)` bits, a
     non-power-of-two mode count lets a packet encode `mode >= modes`, which
     against a right-sized table is a heap OOB read; `_vorbis_synthesis1` and
@@ -387,18 +409,18 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
     `coupling_passes` keep master's fixed shape.
   - `vorbis_info_mapping0` (`mapping0.c`): `chmuxlist`, `coupling_mag`,
     `coupling_ang` sized to `vi->channels` / `coupling_steps` (caps
-    `VIM_CHANNELS`, `VIM_COUPLES`), freed by `mapping0_free_info`.
+    `VIM_CHANNELS`, `VIM_COUPLES`).
     `chmuxlist` is always calloc'd because `mapping0_inverse` indexes it for
     every channel even when `submaps == 1` leaves it unfilled;
     `coupling_mag`/`ang` stay NULL when there is no coupling.
   - `vorbis_info_residue0` (`res012.c`): `secondstages`, `booklist` sized to
     `partitions` and the cascade-bit sum `acc` (caps `VIR_PARTS`,
-    `VIR_BOOKS`), freed by `res0_free_info`. `booklist` uses `acc?acc:1` so a
-    zero-book residue never hits `malloc(0)`.
+    `VIR_BOOKS`). `booklist` uses `acc?acc:1` so a zero-book residue never
+    asks for zero bytes.
   - `vorbis_info_floor1` (`floor1.c`): `partitionclass`, `class_dim`,
     `class_subs`, `class_book`, `class_subbook`, `postlist` sized to
     `partitions` (`VIF_PARTS`), `maxclass+1` (`VIF_CLASS`), and the post
-    count (`VIF_POSIT`), freed by `floor1_free_info`. Allocation is staged as
+    count (`VIF_POSIT`). Allocation is staged as
     each count is discovered, with a pre-pass totalling
     `class_dim[partitionclass[j]]` before `postlist` is allocated. When
     `partitions == 0` the partition/class arrays stay NULL; `postlist` is
@@ -433,8 +455,8 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 
 ## Portability and Housekeeping
 
-- **`os.h`**: includes `custom_allocator.h`; defines host fallbacks for
-  `_ogg_codebook_malloc` / `_ogg_codebook_calloc`; keeps the
+- **`os.h`**: includes `custom_allocator.h`; defines the host fallback for
+  `_ogg_codebook_malloc`; keeps the
   `HAVE_CONFIG_H`-guarded `#include "config.h"`. Its `STIN` ladder
   (including VBCC/Watcom branches) and the absence of `<math.h>`, `M_PI`, and
   `rint` come from the Tremor snapshot the fork was imported from and differ
@@ -544,19 +566,19 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 | `COPYING` | Upstream license text; header gains Tremor and libogg attribution lines |
 | `registry.{c,h}`, `lsp_lookup.h`, `mdct_lookup.h`, `window_lookup.h` | Byte-identical to master |
 | `codebook.h` | Lowmem's, apart from the include path and `vorbis_book_unpack`'s `vorbis_info *` parameter (for the unpack scratch) |
-| `codebook.c` | Lowmem's design plus the hardening, performance, and UB changes above; codebook allocations routed through `_ogg_codebook_*` |
-| `codec_internal.h` | Master's, with a single heap `codebook *book_param` and the eight setup tables as right-sized pointers under `VI_SETUP_MAX` |
+| `codebook.c` | Lowmem's design plus the hardening, performance, and UB changes above; unpack scratch in `vorbis_info::book_scratch`; codebook tables from the book heap |
+| `codec_internal.h` | Master's, with a single heap `codebook *book_param`, the eight setup tables as right-sized pointers under `VI_SETUP_MAX`, and the setup-heap allocator declarations |
 | `mdct.c` | Lowmem's half-block transform plus `mdct_shift_right`/`mdct_unroll_lap`; two fixes vs lowmem; raw s7.24 output; `const LOOKUP_T *` table pointers |
 | `mdct.h` | In-place `mdct_backward` signature; no `mdct_forward`; declares `mdct_shift_right`/`mdct_unroll_lap` |
 | `block.{c,h}` | Block arena and DSP setup arena with their sizing functions; `ARENA_STACK`; `vorbis_synthesis_init_ex`; `pcmavail`/`lapout`/`read` readout; bookkeeping-only `blockin` with hardened granule trim; `work`/`mdctright` allocation; `_clear_retain` variants; `_vds_init` drops a lent codebook scratch |
 | `synthesis.c` | Master's, plus the `mode >= ci->modes` guards in `_vorbis_synthesis1` and `vorbis_packet_blocksize` and the kept-channel `mdct_shift_right` loop in `_vorbis_synthesis1` |
-| `ivorbiscodec.h` | Arena, `work`/`mdctright`, and `channel_keep` fields; codebook scratch fields in `vorbis_info`; `_clear_retain` declarations; `vorbis_comment` and encoder-only declarations absent; `comment_header_seen` in `vorbis_info`; `vorbis_synthesis_headerin` without a comment parameter |
+| `ivorbiscodec.h` | Arena, `work`/`mdctright`, and `channel_keep` fields; `vorbis_info_heap` and the codebook scratch in `vorbis_info`; `_clear_retain` declarations; `vorbis_comment` and encoder-only declarations absent; `comment_header_seen` in `vorbis_info`; `vorbis_synthesis_headerin` without a comment parameter |
 | `backends.h` | `arena_size` vtable callback; right-sized pointer arrays with `VIM_*`/`VIR_*` caps; residue/floor1 setup structs carry their decode-time precompute; `vorbis_info_floor0::look_cache`; no `vorbis_look_*` struct definitions |
-| `info.c` | No comment machinery; lowmem-style flat `book_param` unpack; right-sized setup tables; `vorbis_info_clear_retain`; `vorbis_info_lend_scratch`; codebook scratch release; count and NULL guards; no `vorbis_info_blocksize`/`vorbis_synthesis_idheader`; blocksize-exponent guard |
-| `mapping0.c` | `ARENA_STACK` temporaries; writes `vd->work[]`; decode-mask gate on floor-apply/iMDCT; right-sized `chmuxlist`/coupling arrays; look-free dispatch with floor0 `look_cache`; no `seq`/`_analysis_output` |
-| `res012.c` | Right-sized `secondstages`/`booklist`; `stagemasks`/`stagebooks`/`stages` built at unpack; arithmetic class-index decode with the `partvals` bound; flat `unsigned char` `partword` rows; identity `res0_look`; no `TRAIN_RES` block |
-| `floor0.c` | Setup validation (`ampbits`, `numbooks`, book `dec_type`/`dim`); NULL-checked allocation; unsigned-cast shifts; `vorbis_invsqlook_i` guard; `static vorbis_lsp_to_curve`; `floor0_look` on the setup arena with `floor0_arena_size`; `(void)` casts |
-| `floor1.c` | Right-sized setup arrays; `forward_index`/neighbors built at unpack; identity `floor1_look`; `floor1_quant_q[4]`; unsigned-cast `room`; tail loop applies the dB lookup; no `<math.h>` |
+| `info.c` | No comment machinery; lowmem-style flat `book_param` unpack; right-sized setup tables; setup heaps; `vorbis_info_clear_retain`; `vorbis_info_lend_scratch`; codebook scratch release; count and NULL guards; no `vorbis_info_blocksize`/`vorbis_synthesis_idheader`; blocksize-exponent guard |
+| `mapping0.c` | `ARENA_STACK` temporaries; writes `vd->work[]`; decode-mask gate on floor-apply/iMDCT; right-sized `chmuxlist`/coupling arrays from the setup heap; no-op `mapping0_free_info`; look-free dispatch with floor0 `look_cache`; no `seq`/`_analysis_output` |
+| `res012.c` | Right-sized `secondstages`/`booklist` from the setup heap; no-op `res0_free_info`; `stagemasks`/`stagebooks`/`stages` built at unpack; arithmetic class-index decode with the `partvals` bound; flat `unsigned char` `partword` rows; identity `res0_look`; no `TRAIN_RES` block |
+| `floor0.c` | Setup validation (`ampbits`, `numbooks`, book `dec_type`/`dim`); setup struct from the setup heap; no-op `floor0_free_info`; unsigned-cast shifts; `vorbis_invsqlook_i` guard; `static vorbis_lsp_to_curve`; `floor0_look` on the setup arena with `floor0_arena_size`; `(void)` casts |
+| `floor1.c` | Right-sized setup arrays from the setup heap; no-op `floor1_free_info`; `forward_index`/neighbors built at unpack; identity `floor1_look`; `floor1_quant_q[4]`; unsigned-cast `room`; tail loop applies the dB lookup; no `<math.h>` |
 | `window.{c,h}` | Only `_vorbis_window()` remains; no `<math.h>` |
 | `misc.h` | `WORDS_BIGENDIAN` gate; non-const `LOOKUP_T`; `HAVE_SYS_TYPES_H` gate; unsigned-cast `MULT31`/`MULT31_SHIFT15`; no `VFLOAT_*`, no `CLIP_TO_15` |
 | `os.h` | Allocator hooks; codebook allocator host fallbacks |
