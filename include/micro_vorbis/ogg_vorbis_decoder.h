@@ -47,30 +47,33 @@ namespace micro_vorbis {
 /// @brief Result codes for OggVorbisDecoder operations
 ///
 /// Non-negative values (>= 0) indicate success/informational states, negative values indicate
-/// errors. One error, OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL, is recoverable: resize the
-/// output buffer and retry the call. After any other error, call reset() and feed the
-/// stream again from its first page; input already consumed cannot be re-parsed.
+/// errors. One error, OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL, is recoverable: pass an
+/// output buffer of at least one frame and retry the call. After any other error, call reset() and
+/// feed the stream again from its first page; input already consumed cannot be re-parsed.
 ///
 /// Error checking pattern:
 /// - Use `result < 0` to check for errors
 /// - Use `result >= 0` to check for success/informational states
-/// - `OGG_VORBIS_DECODER_SUCCESS` (0) means an audio frame was decoded (check bytes_written)
+/// - `OGG_VORBIS_DECODER_SUCCESS` (0) means audio was output (check bytes_written)
 /// - `OGG_VORBIS_DECODER_STREAM_INFO_READY` (1) means all headers are parsed and the PCM format is
 /// available
-/// - `OGG_VORBIS_DECODER_NEED_MORE_DATA` (2) means no audio was produced; feed more input data
-/// - `OGG_VORBIS_DECODER_END_OF_STREAM` (3) means the stream is fully decoded; no more audio
+/// - `OGG_VORBIS_DECODER_NEED_MORE_DATA` (2) means no audio was produced and none is pending;
+/// call again with the rest of the input, or more input once it is used up
+/// - `OGG_VORBIS_DECODER_END_OF_STREAM` (3) means the stream is fully decoded and all of it was
+/// output; no more audio
 /// - `OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL` (-1) is a recoverable error: the output
-/// buffer can't hold this frame; size it with get_required_output_bytes() and retry
+/// buffer can't hold one frame (num_channels() * 2 bytes); nothing was consumed, so retry with a
+/// larger buffer
 enum OggVorbisResult : int8_t {
     // Success / informational (>= 0)
-    OGG_VORBIS_DECODER_SUCCESS = 0,  // Audio frame decoded (check bytes_written output parameter)
+    OGG_VORBIS_DECODER_SUCCESS = 0,  // Audio output (check bytes_written output parameter)
     OGG_VORBIS_DECODER_STREAM_INFO_READY =
         1,                                  // All three Vorbis headers parsed; PCM format available
-    OGG_VORBIS_DECODER_NEED_MORE_DATA = 2,  // No audio produced this call; feed more input data
-    OGG_VORBIS_DECODER_END_OF_STREAM = 3,   // Stream fully decoded; no more audio frames
+    OGG_VORBIS_DECODER_NEED_MORE_DATA = 2,  // No audio produced or pending; keep feeding input
+    OGG_VORBIS_DECODER_END_OF_STREAM = 3,   // Stream fully decoded and output; no more audio
 
     // Errors (< 0)
-    OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL = -1,  // Output buffer can't hold this frame
+    OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL = -1,  // Output buffer can't hold one frame
     // Also returned for an out-of-memory failure while unpacking the setup header
     // (codebooks): Tremor cannot distinguish that allocation failure from a malformed
     // header, so it is reported here instead of as ERROR_ALLOCATION_FAILED.
@@ -109,11 +112,12 @@ public:
     uint32_t bytes_per_sample() const {
         return 2;
     }
-    /// @brief Safe output buffer size, in bytes, for any single decode() call
+    /// @brief Output buffer size, in bytes, that takes any packet's whole output in one call
     ///
-    /// Allocate this many bytes and decode() never returns
-    /// OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL; pass it directly as decode()'s
-    /// output_size_bytes.
+    /// The recommended size: with a buffer this large, every decode() call outputs a whole
+    /// packet and nothing is ever left pending; pass it directly as decode()'s
+    /// output_size_bytes. Smaller buffers, down to one frame (num_channels() * 2 bytes), also
+    /// work; see OggVorbisDecoder::decode().
     /// @return Output buffer size in bytes (all channels), or 0 before headers are parsed
     uint32_t max_output_bytes() const {
         return (this->max_block_size_ / 2) * this->num_channels_ * this->bytes_per_sample();
@@ -200,6 +204,11 @@ enum class SpeakerRole : uint8_t {
  * 4. On OGG_VORBIS_DECODER_SUCCESS, check bytes_written for the decoded audio
  * 5. Advance input pointer by bytes_consumed
  * 6. Repeat until decode() returns OGG_VORBIS_DECODER_END_OF_STREAM
+ *
+ * The example sizes the output buffer with max_output_bytes(), so each call outputs a
+ * whole packet and nothing is ever pending. A smaller buffer (down to one frame) also
+ * works, but then the loop must keep calling after its input runs out, until decode()
+ * returns NEED_MORE_DATA or END_OF_STREAM; see decode().
  *
  * Example:
  * @code
@@ -320,8 +329,8 @@ public:
     /// @brief Reset the decoder to its initial state, ready to decode a new stream
     ///
     /// Resets all decode state (Tremor block/DSP/info state, Ogg demuxer state, the
-    /// header-parse state machine, PCM format, packet counter, end-of-stream and
-    /// pending-PCM flags, and the required-output-bytes counter). The Tremor block,
+    /// header-parse state machine, PCM format, packet counter, end-of-stream flag,
+    /// pending output, and the required-output-bytes counter). The Tremor block,
     /// DSP, and codebook arenas are freed and then re-allocated from the next stream's
     /// setup, because their sizes depend on that stream's codebooks, block size, and
     /// channel count. The Ogg demuxer's packet-assembly buffer is kept and reused. The
@@ -346,19 +355,44 @@ public:
     /// @brief Decode Ogg Vorbis data and output PCM samples
     ///
     /// This method processes input data, parsing Ogg pages and packets,
-    /// and decoding Vorbis frames to PCM output.
+    /// and decoding Vorbis packets to PCM output.
     ///
-    /// @param input Pointer to input Ogg Vorbis data (must not be nullptr)
+    /// Once decoding begins, the output buffer must hold at least one frame (one 16-bit
+    /// sample per output channel, num_channels() * 2 bytes); a smaller one returns
+    /// OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL and consumes nothing. A buffer of
+    /// get_pcm_format().max_output_bytes() is recommended: it takes every packet's whole
+    /// output in one call, so nothing is ever left pending.
+    ///
+    /// Each call outputs at most one packet's worth: as many whole frames of the current
+    /// packet's output as fit. It never starts the next packet in the same call, so a call
+    /// that outputs either fills the buffer or finishes the packet. Output that did not fit
+    /// stays pending and goes out first on the following calls, before any more input is
+    /// read: each returns OGG_VORBIS_DECODER_SUCCESS with bytes_consumed == 0 until
+    /// get_pending_bytes() is 0. The packet is decoded only once; those calls only window
+    /// and overlap-add the next part of it.
+    ///
+    /// After the last input, keep calling with no new input (input_len 0; input may be
+    /// nullptr) until decode() returns OGG_VORBIS_DECODER_NEED_MORE_DATA or
+    /// OGG_VORBIS_DECODER_END_OF_STREAM, or until get_pending_bytes() is 0. Neither result
+    /// is returned while output is pending, so a loop that stops as soon as its input runs
+    /// out loses the end of the last packet. Stop such a loop on errors too: some errors
+    /// consume no input, so a loop that only watches the input length can spin forever.
+    /// While input remains, NEED_MORE_DATA only means this call produced no audio (a header,
+    /// or a packet that outputs nothing), so keep feeding the input.
+    ///
+    /// @param input Pointer to input Ogg Vorbis data (may be nullptr only when input_len is 0)
     /// @param input_len Number of bytes available in input
     /// @param output Pointer to output buffer for PCM samples. May be nullptr during
     ///               header parsing; must not be nullptr once decoding begins.
     ///               The buffer must be aligned for int16_t access (2-byte alignment);
     ///               buffers from new/malloc/heap_caps_malloc always satisfy this.
     ///               Currently outputs 16-bit signed PCM samples (int16_t).
-    /// @param output_size_bytes Number of bytes available in output buffer
+    /// @param output_size_bytes Number of bytes available in output buffer (at least one frame
+    ///                          once decoding begins)
     /// @param[out] bytes_consumed Number of input bytes consumed (may be buffered internally)
     /// @param[out] bytes_written Number of PCM bytes written to output (total across all channels;
-    ///                           e.g. a stereo block of 1024 frames => 2048 samples => 4096 bytes)
+    ///                           e.g. 1024 stereo frames => 2048 samples => 4096 bytes). Always
+    ///                           a whole number of frames
     ///
     /// @return Informational code (>= 0) or negative error code; see OggVorbisResult
     ///
@@ -367,16 +401,15 @@ public:
     ///       fails, returns OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED; recover
     ///       with reset() and re-feed the stream from its first page.
     ///
-    /// @note Parameter Validation: input must be non-null (always). output must be
-    ///       non-null only after headers are processed (STATE_DECODING); during header
-    ///       parsing, a null output pointer is accepted.
+    /// @note Parameter Validation: input may be null only with input_len 0 (no new
+    ///       input); a null input with bytes returns OGG_VORBIS_DECODER_ERROR_INPUT_INVALID.
+    ///       output must be non-null only after headers are processed (STATE_DECODING);
+    ///       during header parsing, a null output pointer is accepted.
     ///
     /// @note The user must advance the input pointer by bytes_consumed before
     ///       calling decode() again.
     /// @note output_size_bytes and bytes_written are both in bytes, so they share the
-    ///       output buffer's unit directly. If the buffer is too small, decode() returns
-    ///       OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL; call
-    ///       get_required_output_bytes() for the exact byte count and retry.
+    ///       output buffer's unit directly.
     /// @note Accepts arbitrarily small input chunks (even 1 byte at a time); an internal
     ///       staging buffer reassembles header packets split across chunks.
     MICRO_VORBIS_NODISCARD
@@ -402,23 +435,34 @@ public:
     // Output Buffer Helpers
     // ========================================
 
-    /// @brief Get the required output buffer size, in bytes, for the last packet
+    /// @brief Get the output buffer size, in bytes, that takes the last packet's whole output
     ///
-    /// This method returns the byte count (across all channels) needed to decode the most
-    /// recently processed audio packet. Call it after receiving
-    /// OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL to size the buffer before retrying;
-    /// pass it directly as decode()'s output_size_bytes.
+    /// This method returns the byte count (across all channels) of the most recently decoded
+    /// audio packet's whole output: a buffer this size receives it in one decode() call.
+    /// Smaller buffers, down to one frame, receive it across several calls instead (see
+    /// decode()), so this is a sizing aid, not a requirement.
     ///
     /// Unlike max_output_bytes() (a stream-wide upper bound), this is the exact size the last
     /// packet needs, so callers that allocate lazily can grow to fit each packet.
     ///
-    /// @return Required size in bytes (all channels), or 0 if no audio packet has been
-    ///         processed yet (i.e., still parsing headers)
+    /// @return Size in bytes (all channels), or 0 if no audio packet has produced output yet
+    ///         (i.e., still parsing headers)
     ///
-    /// @note This value is updated each time an audio packet is processed,
-    ///       regardless of whether decoding succeeded or failed.
+    /// @note This value is updated each time an audio packet that produces output is decoded.
     size_t get_required_output_bytes() const {
         return this->required_output_bytes_;
+    }
+
+    /// @brief Get the decoded output not yet written, in bytes
+    ///
+    /// Nonzero only after decode() was given an output buffer smaller than the current
+    /// packet's output. The next decode() calls write these bytes first, consuming no input.
+    /// reset() drops them. Counted in bytes, like decode()'s bytes_written, across all output
+    /// channels and always a whole number of frames.
+    ///
+    /// @return Pending output in bytes, or 0 when nothing is pending
+    size_t get_pending_bytes() const {
+        return this->get_pending_frames() * this->output_frame_bytes();
     }
 
 private:
@@ -447,8 +491,17 @@ private:
                                         int64_t granule_pos, bool is_eos, uint8_t* output,
                                         size_t output_size_bytes, size_t& bytes_written);
 
-    /// @brief Read pending PCM samples from tremor DSP state into output buffer
+    /// @brief Write the current packet's pending output, as many whole frames as fit
     OggVorbisResult output_pcm(uint8_t* output, size_t output_size_bytes, size_t& bytes_written);
+
+    /// @brief Frames of the current packet's output not yet written (0 when none)
+    size_t get_pending_frames() const;
+
+    /// @brief Bytes in one output frame: one 16-bit sample per output channel
+    size_t output_frame_bytes() const {
+        return static_cast<size_t>(this->pcm_format_.num_channels()) *
+               this->pcm_format_.bytes_per_sample();
+    }
 
     // ========================================
     // Private Types
@@ -497,7 +550,6 @@ private:
     uint8_t comment_magic_buf_[7]{};  // Buffer for 0x03 + "vorbis" magic
     uint8_t comment_magic_len_{0};    // Bytes accumulated in magic buffer
     bool enable_crc_{false};          // CRC validation setting (passed to OggDemuxer)
-    bool has_pending_pcm_{false};     // Set when ERROR_OUTPUT_BUFFER_TOO_SMALL is returned
     bool received_eos_{false};        // Set once the end-of-stream page has been seen
     uint8_t requested_channels_{0};   // Output channel count (0 = use file's channel count)
     SpeakerRole sel_[8]{};            // Raw channel selection (role-selecting constructor)

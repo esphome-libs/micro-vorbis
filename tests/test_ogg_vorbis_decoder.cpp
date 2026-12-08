@@ -93,9 +93,9 @@ struct DecodeOutput {
 // Drive a decoder over `data`, offering at most `chunk` input bytes per call
 // (simulating streamed input; the window grows if the decoder makes no
 // progress, as a real ring buffer would accumulate). If `tiny_buf_bytes` is
-// nonzero, every fresh packet is first offered that many output bytes, and on
-// ERROR_OUTPUT_BUFFER_TOO_SMALL the call is retried with exactly the reported
-// required size - exercising the pending-PCM recovery path on every frame.
+// nonzero, every call after STREAM_INFO_READY is offered that many output bytes,
+// so packets go out across several calls. On ERROR_OUTPUT_BUFFER_TOO_SMALL the call
+// is retried with the reported required size.
 static DecodeOutput decode_stream(OggVorbisDecoder& dec, const uint8_t* data, size_t len,
                                   size_t chunk = SIZE_MAX, size_t tiny_buf_bytes = 0) {
     DecodeOutput out;
@@ -271,27 +271,27 @@ static bool test_small_output_buffer_recovery() {
     DecodeOutput ref = reference_decode("stereo_44100.ogg");
     CHECK(!ref.errored);
 
-    // Offer every packet a 64-byte buffer first: smaller than any Vorbis block
-    // (min 64 frames/channel), so every frame must take the TOO_SMALL ->
-    // retry-with-required path, including the final frame on the EOS packet.
+    // Offer every call a 64-byte buffer (16 stereo frames): smaller than any Vorbis
+    // packet's output, so every packet goes out across several calls, including the
+    // last one on the EOS packet. A buffer of at least one frame never reports TOO_SMALL.
     {
         OggVorbisDecoder dec;
         DecodeOutput out = decode_file(dec, "stereo_44100.ogg", SIZE_MAX, 64);
         CHECK(!out.errored);
         CHECK(out.eos);
-        CHECK(out.too_small_events > 0);
-        CHECK_EQ(out.too_small_events, out.success_events);
+        CHECK_EQ(out.too_small_events, 0);
+        CHECK(out.success_events > ref.success_events);
         CHECK(outputs_equal(ref, out));
     }
 
-    // Same again with small input chunks: tiny-buffer recovery interleaved
-    // with incremental input must still reproduce the reference exactly.
+    // Same again with small input chunks: partial output interleaved with
+    // incremental input must still reproduce the reference exactly.
     {
         OggVorbisDecoder dec;
         DecodeOutput out = decode_file(dec, "stereo_44100.ogg", 17, 64);
         CHECK(!out.errored);
         CHECK(out.eos);
-        CHECK_EQ(out.too_small_events, out.success_events);
+        CHECK_EQ(out.too_small_events, 0);
         CHECK(outputs_equal(ref, out));
     }
     return true;

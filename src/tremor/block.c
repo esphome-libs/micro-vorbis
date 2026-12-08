@@ -547,9 +547,9 @@ int vorbis_synthesis_pcmavail(vorbis_dsp_state *v){
 /* Reconstruct up to `samples` pending samples of channel ch into out. Runs
    the deferred iMDCT tail + window + overlap-add (mdct_unroll_lap) against
    vd->work[ch] (current block) and vd->mdctright[ch] (previous block's
-   tail); non-consuming, so a caller can call this repeatedly (e.g. retrying
-   after an undersized output buffer) until vorbis_synthesis_read advances
-   out_begin. */
+   tail); non-consuming, so a caller can read the window in pieces, one
+   vorbis_synthesis_read per piece, and resume where it stopped (e.g. when
+   the output buffer holds less than the whole window). */
 int vorbis_synthesis_lapout(vorbis_dsp_state *v,int ch,ogg_int32_t *out,int samples){
   vorbis_info *vi=v->vi;
   codec_setup_info *ci=(codec_setup_info *)vi->codec_setup;

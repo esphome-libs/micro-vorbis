@@ -345,7 +345,6 @@ void OggVorbisDecoder::reset() {
     this->packet_count_ = 0;
     this->required_output_bytes_ = 0;
     this->received_eos_ = false;
-    this->has_pending_pcm_ = false;
 }
 
 // ============================================================================
@@ -359,17 +358,25 @@ OggVorbisResult OggVorbisDecoder::decode(const uint8_t* input, size_t input_len,
     bytes_consumed = 0;
     bytes_written = 0;
 
-    // Validate input pointer
+    // A null input is valid only with no bytes: it supplies no new input, so the call
+    // drains pending PCM and then reports NEED_MORE_DATA or END_OF_STREAM as usual. Point
+    // it at an empty array so nothing below ever sees a null input pointer.
     if (!input) {
-        return OGG_VORBIS_DECODER_ERROR_INPUT_INVALID;
+        if (input_len != 0) {
+            return OGG_VORBIS_DECODER_ERROR_INPUT_INVALID;
+        }
+        static const uint8_t NO_INPUT[1] = {0};
+        input = NO_INPUT;
     }
 
-    // Validate output buffer only when decoding audio (not during header parsing)
+    // Validate output buffer only when decoding audio (not during header parsing). The
+    // buffer must hold at least one frame (one sample per output channel); checking it
+    // here, before any input is read, means a too-small buffer consumes nothing.
     if (this->state_ == STATE_DECODING) {
         if (!output) {
             return OGG_VORBIS_DECODER_ERROR_INPUT_INVALID;
         }
-        if (output_size_bytes == 0) {
+        if (output_size_bytes < this->output_frame_bytes()) {
             return OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL;
         }
     }
@@ -443,11 +450,11 @@ OggVorbisResult OggVorbisDecoder::decode(const uint8_t* input, size_t input_len,
         }
     }
 
-    // If previous call returned ERROR_OUTPUT_BUFFER_TOO_SMALL, output pending PCM
-    // without consuming new input from the demuxer. This must run before the
-    // end-of-stream guard below so the final frame is never dropped when it
-    // arrives on the EOS packet but does not fit the output buffer.
-    if (this->has_pending_pcm_) {
+    // Output left from the current packet goes out first, without reading input or
+    // touching the demuxer. This must run before the end-of-stream guard below so the
+    // end of the final packet is never dropped when it arrives on the EOS packet but
+    // does not fit the output buffer.
+    if (this->get_pending_frames() > 0) {
         return this->output_pcm(output, output_size_bytes, bytes_written);
     }
 
@@ -796,22 +803,33 @@ OggVorbisResult OggVorbisDecoder::handle_audio_packet(const uint8_t* packet_data
         // Non-zero is a non-audio packet (OV_ENOTAUDIO, e.g. a stray header) or a
         // corrupt audio packet (OV_EBADPACKET, or a negative mapping-inverse code).
         // Skip it instead of aborting. The first-block warmup that produces no PCM
-        // is not seen here: synthesis succeeds and pcmout returns 0, handled in
-        // output_pcm(). Advance packet_count_ so Tremor reads this as a real gap.
+        // is not seen here: synthesis succeeds and pcmavail returns 0, handled
+        // below. Advance packet_count_ so Tremor reads this as a real gap.
         this->packet_count_++;
         return OGG_VORBIS_DECODER_NEED_MORE_DATA;
     }
 
-    // Feed the synthesized block into the DSP state
+    // Feed the synthesized block into the DSP state. blockin only fails while the
+    // previous packet's output is still pending, and decode() drains that before it
+    // reads another packet, so this is not expected to fire.
     ret = vorbis_synthesis_blockin(&this->tremor_->vd, &this->tremor_->vb);
+    this->packet_count_++;
     if (ret != 0) {
-        // Advance packet_count_ to match the other paths, even though this error
-        // is terminal for the caller.
-        this->packet_count_++;
         return OGG_VORBIS_DECODER_ERROR_DECODE_FAILED;
     }
 
-    // Read and output PCM samples
+    // Frames this packet outputs. The first packet only primes the overlap and outputs
+    // none (normal at stream start), and granule trimming can also leave none.
+    const int avail = vorbis_synthesis_pcmavail(&this->tremor_->vd);
+    if (avail <= 0) {
+        return OGG_VORBIS_DECODER_NEED_MORE_DATA;
+    }
+
+    // Byte count (all channels) a buffer needs to take this packet's whole output in one call
+    this->required_output_bytes_ = static_cast<size_t>(avail) * this->output_frame_bytes();
+
+    // Output as much of this packet as fits; the rest stays pending in Tremor's readout
+    // window and goes out on the following calls
     return this->output_pcm(output, output_size_bytes, bytes_written);
 }
 
@@ -824,12 +842,12 @@ namespace {
 constexpr size_t LAPOUT_CHUNK = 64;
 }  // namespace
 
-// Whole-packet downmix readout: reconstruct up to 8 source planes strip by strip
-// and fold each strip to mono or stereo. Kept out of output_pcm as a noinline
+// Downmix readout: reconstruct up to 8 source planes strip by strip and fold each
+// strip to mono or stereo. Kept out of output_pcm as a noinline
 // function because the 8-plane strip array is by far the largest object on the
 // decode stack: stack frames are sized at compile time for the worst branch, so
 // inlined it would be reserved for every stream, including mono/native ones that
-// never take this path. Called once per packet, so the call cost is noise.
+// never take this path. Called once per decode() call, so the call cost is noise.
 __attribute__((noinline)) static void output_downmix(vorbis_dsp_state* vd, int16_t* pcm_output,
                                                      size_t num_samples, uint8_t stream_channels,
                                                      uint8_t output_channels) {
@@ -880,33 +898,17 @@ __attribute__((noinline)) static void output_downmix(vorbis_dsp_state* vd, int16
 
 OggVorbisResult OggVorbisDecoder::output_pcm(uint8_t* output, size_t output_size_bytes,
                                              size_t& bytes_written) {
-    bytes_written = 0;
-
-    // Pending finalized samples not yet consumed by vorbis_synthesis_read.
-    int avail = vorbis_synthesis_pcmavail(&this->tremor_->vd);
-
-    if (avail <= 0) {
-        // No samples available yet (normal during startup)
-        this->packet_count_++;
-        return OGG_VORBIS_DECODER_NEED_MORE_DATA;
-    }
-
-    size_t num_samples = static_cast<size_t>(avail);
-    uint8_t stream_channels = static_cast<uint8_t>(this->tremor_->vi.channels);
+    const uint8_t stream_channels = static_cast<uint8_t>(this->tremor_->vi.channels);
     const uint8_t output_channels = static_cast<uint8_t>(this->pcm_format_.num_channels());
 
-    // Output byte count (all channels) this packet needs
-    this->required_output_bytes_ = num_samples * output_channels * sizeof(int16_t);
-
-    // Check if output buffer is large enough; output_size_bytes is in bytes, as is the
-    // requirement. Nothing has been consumed yet (vorbis_synthesis_lapout is
-    // non-consuming), so it's safe to bail here and retry from scratch next call.
-    if (output_size_bytes < this->required_output_bytes_) {
-        // Samples remain in DSP state - set pending flag so next decode() call
-        // outputs them without consuming a new packet from the demuxer
-        this->has_pending_pcm_ = true;
-        return OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL;
-    }
+    // Frames to write this call: the rest of the current packet's output, limited to
+    // the whole frames that fit. decode() has already checked that at least one frame
+    // fits and that some output is pending. Each strip below reconstructs exactly the
+    // frames it writes, and vorbis_synthesis_read then advances the readout window past
+    // them, so a later call resumes where this one stopped and repeats no work.
+    const size_t pending = this->get_pending_frames();
+    const size_t room = output_size_bytes / this->output_frame_bytes();
+    const size_t num_samples = pending < room ? pending : room;
 
     // Convert from tremor fixed-point s7.24 format to interleaved 16-bit PCM, one
     // LAPOUT_CHUNK-sample strip at a time: lapout reconstructs (iMDCT tail + window +
@@ -962,13 +964,26 @@ OggVorbisResult OggVorbisDecoder::output_pcm(uint8_t* output, size_t output_size
     // Note: start-priming and end-of-stream granule trimming are handled inside
     // Tremor (vorbis_synthesis_blockin), which trims out_begin/out_end before
     // vorbis_synthesis_pcmavail reports them. The wrapper therefore needs no
-    // granule-position bookkeeping of its own.
+    // granule-position bookkeeping of its own, and splitting a packet's output
+    // across calls leaves the trimmed range unchanged.
 
     // Report the total bytes written across all output channels.
     bytes_written = num_samples * output_channels * sizeof(int16_t);
-    this->packet_count_++;
-    this->has_pending_pcm_ = false;
     return OGG_VORBIS_DECODER_SUCCESS;
+}
+
+// ============================================================================
+// Pending Output
+// ============================================================================
+
+size_t OggVorbisDecoder::get_pending_frames() const {
+    // Tremor's readout window (out_begin/out_end) is the only record of pending output,
+    // so reset() and vorbis_dsp_clear() clear it with the rest of the DSP state.
+    if (!this->tremor_ || !this->tremor_->dsp_initialized) {
+        return 0;
+    }
+    const int avail = vorbis_synthesis_pcmavail(&this->tremor_->vd);
+    return avail > 0 ? static_cast<size_t>(avail) : 0;
 }
 
 }  // namespace micro_vorbis
