@@ -81,6 +81,7 @@ set(DECODER_TESTS
     small_output_buffer_recovery
     end_of_stream_sticky
     reset_reuse
+    reset_arena_reuse
     downmix_mono_from_stereo
     upmix_stereo_from_mono
     downmix_stereo_from_multichannel

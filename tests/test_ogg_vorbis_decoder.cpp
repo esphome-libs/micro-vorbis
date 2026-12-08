@@ -358,6 +358,53 @@ static bool test_reset_reuse() {
     return true;
 }
 
+static bool test_reset_arena_reuse() {
+    // reset() keeps Tremor's block and DSP arenas and replaces one only when the next
+    // stream needs a larger one. Walk one decoder up and down the fixtures' arena sizes,
+    // so streams alternately reuse a larger arena and outgrow a smaller one; each decode
+    // must match a fresh decoder bit for bit.
+    const char* const files[] = {"mono_44100.ogg", "surround71_48000.ogg", "stereo_8000.ogg",
+                                 "quad_44100.ogg", "surround51_48000.ogg", "surround71_48000.ogg",
+                                 "mono_44100.ogg"};
+    OggVorbisDecoder dec;
+    for (const char* file : files) {
+        DecodeOutput ref = reference_decode(file);
+        CHECK(!ref.errored);
+        dec.reset();
+        DecodeOutput out = decode_file(dec, file);
+        CHECK(outputs_equal(ref, out));
+    }
+
+    // A stream abandoned partway through its audio leaves arenas holding stale state;
+    // the next stream must not see it.
+    {
+        std::vector<uint8_t> partial = read_file("surround71_48000.ogg");
+        CHECK(partial.size() > 2);
+        partial.resize(partial.size() / 2);
+        dec.reset();
+        DecodeOutput cut = decode_stream(dec, partial.data(), partial.size());
+        CHECK(cut.header_ready);
+        CHECK(!cut.eos);
+        dec.reset();
+        DecodeOutput out = decode_file(dec, "surround51_48000.ogg");
+        CHECK(outputs_equal(reference_decode("surround51_48000.ogg"), out));
+    }
+
+    // Raw channel selection sizes the DSP arena by the kept channels, so a selecting
+    // decoder sees different arena sizes for the same files.
+    const SpeakerRole roles[] = {SpeakerRole::FL, SpeakerRole::FR};
+    OggVorbisDecoder sel(roles, 2);
+    for (const char* file : files) {
+        OggVorbisDecoder fresh(roles, 2);
+        DecodeOutput ref = decode_file(fresh, file);
+        CHECK(!ref.errored);
+        sel.reset();
+        DecodeOutput out = decode_file(sel, file);
+        CHECK(outputs_equal(ref, out));
+    }
+    return true;
+}
+
 static bool test_downmix_mono_from_stereo() {
     DecodeOutput ref = reference_decode("stereo_44100.ogg");
     CHECK(!ref.errored);
@@ -1307,6 +1354,7 @@ static const TestCase TESTS[] = {
     {"small_output_buffer_recovery", test_small_output_buffer_recovery},
     {"end_of_stream_sticky", test_end_of_stream_sticky},
     {"reset_reuse", test_reset_reuse},
+    {"reset_arena_reuse", test_reset_arena_reuse},
     {"downmix_mono_from_stereo", test_downmix_mono_from_stereo},
     {"upmix_stereo_from_mono", test_upmix_stereo_from_mono},
     {"downmix_stereo_from_multichannel", test_downmix_stereo_from_multichannel},

@@ -59,6 +59,8 @@ struct OggVorbisDecoder::TremorState {
     vorbis_info vi{};
     vorbis_dsp_state vd{};
     vorbis_block vb{};
+    // vd and vb keep their arena allocations across reset(); these flags only record
+    // how far the current stream's setup got.
     bool info_initialized{false};
     bool dsp_initialized{false};
     bool block_initialized{false};
@@ -310,23 +312,30 @@ OggVorbisDecoder::OggVorbisDecoder(const SpeakerRole* roles, uint8_t count, bool
 }
 
 OggVorbisDecoder::~OggVorbisDecoder() {
-    // reset() clears all tremor state (block/dsp/info) in the correct order.
-    // ogg_demuxer_ and tremor_ are then automatically freed by unique_ptr.
-    this->reset();
+    // Free all Tremor state, including the block and DSP arenas that reset() keeps.
+    // Both clears accept a zeroed or retained struct, so they run whatever stage the
+    // stream reached. ogg_demuxer_ and tremor_ are then freed by unique_ptr.
+    if (this->tremor_) {
+        vorbis_block_clear(&this->tremor_->vb);
+        vorbis_dsp_clear(&this->tremor_->vd);
+        if (this->tremor_->info_initialized) {
+            vorbis_info_clear(&this->tremor_->vi);
+        }
+    }
 }
 
 void OggVorbisDecoder::reset() {
-    // Free tremor decode state (block/dsp/info arenas, freed in order). The demuxer
-    // and its buffer are preserved below; the next stream re-allocates tremor state.
+    // Clear Tremor decode state but keep the block and DSP arena allocations: the next
+    // stream's vorbis_block_init()/vorbis_synthesis_init_ex() reuse them when they are
+    // large enough and replace them otherwise. The arenas are retained even when their
+    // stream never finished initializing. vorbis_info (setup structs and codebook
+    // tables) is freed, since it is rebuilt from the next stream's setup header. The
+    // demuxer and its buffer are kept as well (reset below).
     if (this->tremor_) {
-        if (this->tremor_->block_initialized) {
-            vorbis_block_clear(&this->tremor_->vb);
-            this->tremor_->block_initialized = false;
-        }
-        if (this->tremor_->dsp_initialized) {
-            vorbis_dsp_clear(&this->tremor_->vd);
-            this->tremor_->dsp_initialized = false;
-        }
+        vorbis_block_clear_retain(&this->tremor_->vb);
+        vorbis_dsp_clear_retain(&this->tremor_->vd);
+        this->tremor_->block_initialized = false;
+        this->tremor_->dsp_initialized = false;
         if (this->tremor_->info_initialized) {
             vorbis_info_clear(&this->tremor_->vi);
             this->tremor_->info_initialized = false;
@@ -978,7 +987,7 @@ OggVorbisResult OggVorbisDecoder::output_pcm(uint8_t* output, size_t output_size
 
 size_t OggVorbisDecoder::get_pending_frames() const {
     // Tremor's readout window (out_begin/out_end) is the only record of pending output,
-    // so reset() and vorbis_dsp_clear() clear it with the rest of the DSP state.
+    // so reset() clears it with the rest of the DSP state.
     if (!this->tremor_ || !this->tremor_->dsp_initialized) {
         return 0;
     }
