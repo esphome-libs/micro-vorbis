@@ -33,7 +33,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "micro_vorbis/ogg_vorbis_decoder.h"
-#include "test_audio.h"
+#include "sdkconfig.h"
 
 #include <cinttypes>
 #include <cmath>
@@ -44,11 +44,27 @@
 
 static const char* const TAG = "DECODE_BENCH";
 
+// The plain ESP32 cannot sustain more than one concurrent Vorbis stream, so it stops at one.
+// Define DECODE_BENCH_MAX_CONCURRENT_TASKS at build time to override.
 #ifndef DECODE_BENCH_MAX_CONCURRENT_TASKS
+#if CONFIG_IDF_TARGET_ESP32
+#define DECODE_BENCH_MAX_CONCURRENT_TASKS 1
+#else
 #define DECODE_BENCH_MAX_CONCURRENT_TASKS 4
+#endif
 #endif
 
 static const int MAX_CONCURRENT_TASKS = DECODE_BENCH_MAX_CONCURRENT_TASKS;
+
+// The Ogg Vorbis clip, linked into flash by EMBED_FILES in main/CMakeLists.txt
+extern const uint8_t clip_start[] asm("_binary_clip_ogg_start");
+extern const uint8_t clip_end[] asm("_binary_clip_ogg_end");
+
+// The clip's size from its start and end symbols. They are separate objects to the compiler, so
+// subtracting the pointers would be undefined; the addresses' difference is not.
+static size_t clip_size(const uint8_t* start, const uint8_t* end) {
+    return reinterpret_cast<uintptr_t>(end) - reinterpret_cast<uintptr_t>(start);
+}
 
 // Audio test configurations
 enum class AudioType : uint8_t { VORBIS };
@@ -61,7 +77,7 @@ struct AudioConfig {
 };
 
 static const AudioConfig AUDIO_CONFIGS[] = {
-    {"VORBIS", "Vorbis", test_vorbis_music_data, test_vorbis_music_data_size}};
+    {"VORBIS", "Vorbis", clip_start, clip_size(clip_start, clip_end)}};
 
 static const int NUM_AUDIO_TYPES = sizeof(AUDIO_CONFIGS) / sizeof(AUDIO_CONFIGS[0]);
 
@@ -425,8 +441,11 @@ extern "C" void app_main(void) {
             const AudioConfig* config = &AUDIO_CONFIGS[audio_idx];
             ESP_LOGI(TAG, "%s (%s):", config->name, config->codec);
             for (int i = 0; i < MAX_CONCURRENT_TASKS; i++) {
-                ESP_LOGI(TAG, "  %d task%s  %6" PRId64 " ms", i + 1,
-                         i == 0 ? ": " : "s:", times[audio_idx][i] / 1000);
+                // With a task cap of 1 (the ESP32 default) i is always 0 here
+                // cppcheck-suppress knownConditionTrueFalse
+                const char* suffix = (i == 0) ? ": " : "s:";
+                ESP_LOGI(TAG, "  %d task%s  %6" PRId64 " ms", i + 1, suffix,
+                         times[audio_idx][i] / 1000);
             }
         }
         ESP_LOGI(TAG, "All decodes successful: %s", all_success ? "YES" : "NO");

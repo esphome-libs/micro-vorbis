@@ -24,13 +24,19 @@ tests/fuzz/                 # libFuzzer harness (self-contained CMake project, n
 
 ## Build and Test
 
-### ESP32 (PlatformIO)
+### ESP32 (ESP-IDF)
+
+The ESP32 benchmark builds with `idf.py` (CI: ESP-IDF v5.5), one build directory per target with its `sdkconfig` inside. ESP-IDF names a component after its directory, so the checkout must be named `micro-vorbis`.
 
 ```bash
 cd examples/decode_benchmark
-pio run -e esp32s3                       # build (also: -e esp32)
-pio run -e esp32s3 -t upload -t monitor  # flash and watch benchmark output
-pio run -e esp32s3 -t menuconfig         # Component config, microVorbis Decoder
+idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig set-target esp32s3 build   # configure + build (also esp32, esp32p4)
+idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor                                  # flash and watch benchmark output
+idf.py -B build/esp32s3 menuconfig                                                     # Component config, microVorbis Decoder
+
+# ESP32-P4 chips before revision 3.0 (such as the early eval boards) need their own image; see the benchmark README
+idf.py -B build/esp32p4_rev1 -DSDKCONFIG=build/esp32p4_rev1/sdkconfig \
+    -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1" set-target esp32p4 build
 ```
 
 ### Host (macOS/Linux)

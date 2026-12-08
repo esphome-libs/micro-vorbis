@@ -70,8 +70,8 @@ EXCLUDE_SEGMENTS = {"build", "build_nosan", ".pio", "managed_components", "cmake
 # (see script/cppcheck.sh suppressions and CLAUDE.md). lib/micro-ogg-demuxer
 # is a git submodule, also excluded from house lint there.
 EXCLUDE_DIRS = ["src/tremor", "lib/micro-ogg-demuxer"]
-# Skip files matching any of these basename regexes (generated data headers).
-EXCLUDE_BASENAMES = [r"^test_audio\.h$"]
+# Skip files matching any of these basename regexes.
+EXCLUDE_BASENAMES = []
 
 # Headers the engine must not report (suffix regexes for --ignore-headers).
 IGNORE_HEADERS = ["sdkconfig.h", "stdlib.h", "_abort.h", "_endian.h"]

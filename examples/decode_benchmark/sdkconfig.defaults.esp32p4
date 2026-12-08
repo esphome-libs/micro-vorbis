@@ -1,8 +1,5 @@
-# ESP32-P4 specific overrides.
-
-# P4 runs faster than the S3/ESP32; override the common 240 MHz.
-# 360 MHz suits the pre-rev.300 eval board.
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y
+# ESP32-P4 specific overrides. ESP-IDF builds for chip revision 3.1 and later by default,
+# which run at 400 MHz; boards with an older chip add sdkconfig.defaults.esp32p4_rev1.
 
 # Configure hex (16-line) PSRAM at 200 MHz.
 CONFIG_SPIRAM_MODE_HEX=y
