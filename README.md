@@ -273,7 +273,7 @@ This is useful for sound systems where each device plays one channel of a multic
 
 ## Testing
 
-The wrapper is covered by a ctest suite (`tests/`) that decodes oggenc-generated fixtures and checks output against self-consistent references: chunked streaming at adversarial chunk sizes, buffer-too-small recovery, reset, smart-downmix, raw channel selection, error codes, and CRC validation.
+The wrapper is covered by a ctest suite (`tests/`) that decodes oggenc-generated fixtures and checks output against self-consistent references: chunked streaming at adversarial chunk sizes, output across calls with small output buffers, reset, smart-downmix, raw channel selection, error codes, and CRC validation.
 
 ```bash
 cd tests
@@ -287,6 +287,12 @@ Fixtures are checked into `tests/data/`; regenerate them with `tests/generate_te
 cd host_examples/vorbis_to_wav
 cmake -DENABLE_SANITIZERS=ON -B build && cmake --build build
 ./build/vorbis_to_wav input.ogg output.wav
+```
+
+`--output-frames <n>` gives `decode()` an output buffer of `n` frames (1 to 4096) instead of a whole packet's, and `--chunk-size <bytes>` sets how much input each call is fed. `test_partial_output.py` decodes every fixture with a range of both and checks that the WAV files match the whole-buffer decode byte for byte:
+
+```bash
+python3 test_partial_output.py --decoder build/vorbis_to_wav
 ```
 
 Add `-DENABLE_WERROR=ON` to either cmake command to treat warnings as errors (off by default). A libFuzzer harness lives in [tests/fuzz/](tests/fuzz/) for fuzzing the streaming decoder; see its README for build and run instructions.

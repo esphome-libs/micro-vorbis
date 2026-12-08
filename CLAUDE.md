@@ -45,6 +45,8 @@ idf.py -B build/esp32p4_rev1 -DSDKCONFIG=build/esp32p4_rev1/sdkconfig \
 cd host_examples/vorbis_to_wav
 cmake -DENABLE_SANITIZERS=ON -B build && cmake --build build
 ./build/vorbis_to_wav input.ogg output.wav
+./build/vorbis_to_wav --output-frames 7 --chunk-size 37 input.ogg output.wav   # small output buffer, small input chunks
+python3 test_partial_output.py --decoder build/vorbis_to_wav                    # small-buffer decodes vs whole-buffer, every fixture
 ```
 
 ### Unit tests
