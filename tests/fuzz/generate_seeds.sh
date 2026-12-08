@@ -155,7 +155,8 @@ ffmpeg -hide_banner -loglevel error -y -i "$tmp/tone_st_441.wav" "${strict_flag[
 #
 # cfg layout (matches the harness): bit0 = enable CRC, bits1-2 = mode
 #   (0 passthrough/follow-file, 1 mono downmix, 2 stereo downmix, 3 role-select),
-#   bit3 = replay the stream a second time across a reset().
+#   bit3 = replay the stream a second time across a reset(),
+#   bit4 = small-output mode (output buffers sized by the control bytes).
 # ---------------------------------------------------------------------------
 
 # Emit one raw byte from a decimal value. Octal escape keeps this portable to
@@ -207,6 +208,11 @@ mkvariant "$st" cfg_downmix_stereo.ogg                  4        # stereo downmi
 mkvariant "$st" cfg_roleselect.ogg                      6 2 0 1  # select 2 channels (FL,FR)
 mkvariant seeds_ogg/vorbis_6ch_48000_q4.ogg cfg_roleselect_6ch.ogg 6 2 0 1
 mkvariant "$st" cfg_replay.ogg                          8        # passthrough + reset-replay
+mkvariant "$st" cfg_small_output.ogg                    16       # small output buffers
+mkvariant "$st" cfg_small_output_mono.ogg               18       # small output + mono downmix
+mkvariant "$st" cfg_small_output_replay.ogg             24       # small output + reset-replay
+mkvariant seeds_ogg/vorbis_6ch_48000_q4.ogg cfg_small_output_6ch.ogg 16
+mkvariant seeds_ogg/vorbis_6ch_48000_q4.ogg cfg_small_output_roleselect_6ch.ogg 22 2 0 1
 
 # Every pristine base: neutral passthrough tail (cfg=0) so the full .ogg
 # survives as payload while libFuzzer still gets a mutable flag region.

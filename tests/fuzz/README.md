@@ -20,7 +20,8 @@ final partial Ogg page is truncated, but the rest decodes as-is.
 
 - One config byte: bit 0 enables CRC validation; bits 1-2 pick the constructor
   mode -- 0 follow-the-file, 1 mono downmix, 2 stereo downmix, 3 raw role-select;
-  bit 3 replays the whole stream a second time across a `reset()`.
+  bit 3 replays the whole stream a second time across a `reset()`; bit 4 turns on
+  small-output mode (below).
 - Role-select mode then pulls a count (passed verbatim, so out-of-range values
   exercise the invalid-count fallback) and one role byte per output channel.
 - An exhausted provider reads 0, i.e. the historical default: follow-the-file
@@ -38,7 +39,24 @@ On every decode the harness asserts a set of **Tier 1 structural invariants**
 matches the configured target when that target is fixed; the decoded byte
 count is a multiple of the channel count times the bytes per sample; a single
 decode never writes more than `max_output_bytes()` (the per-call buffer-sizing
-bound); and the decoder never reports more bytes than the output buffer holds.
+bound); and the decoder never reports more bytes than the output buffer holds,
+nor writes past it (a canary fills the 64 bytes after the output size on every
+call).
+Every pass ends by draining with a null input and no bytes, and on every call
+the harness also checks that `NEED_MORE_DATA` and `END_OF_STREAM` come only with
+nothing pending.
+
+In **small-output mode** (cfg bit 4), each call after `STREAM_INFO_READY` gets
+an output buffer sized by the next control byte: under one frame, 1 to 239
+frames (on odd bytes with `frame_bytes - 1` extra bytes that hold no whole
+frame), or `max_output_bytes()`. On every call the harness asserts the
+partial-output rules: a buffer under one frame returns
+`ERROR_OUTPUT_BUFFER_TOO_SMALL` and changes nothing, and nothing larger does;
+output pending at the start of a call goes out first, with no input consumed
+and exactly `min(pending, whole frames that fit)` bytes written; a new packet's
+written plus pending bytes equal `get_required_output_bytes()`; and a call that
+outputs either fills the buffer or finishes the packet.
+
 A violation aborts, surfacing it like any sanitizer finding.
 
 ## Requirements
@@ -87,8 +105,8 @@ back of the input, a bare `.ogg` would lose its final page to those reads. The
 tail is a neutral chunk-control region plus one `cfg` byte, so the whole `.ogg`
 survives as decoder payload while libFuzzer still has a mutable region to flip
 the flags. A few `cfg_*.ogg` variants pre-set `cfg` (CRC on, mono/stereo
-downmix, role-select) so those wrapper paths are seeded directly rather than
-found by mutation.
+downmix, role-select, small output) so those wrapper paths are seeded directly
+rather than found by mutation.
 
 Both directories are local-only: the repo-wide `*.ogg` gitignore pattern
 keeps the seeds out of the tree, and `corpus_ogg/` is explicitly ignored so
