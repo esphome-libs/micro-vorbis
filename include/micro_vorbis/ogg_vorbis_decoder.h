@@ -330,11 +330,15 @@ public:
     ///
     /// Resets all decode state (Tremor block/DSP/info state, Ogg demuxer state, the
     /// header-parse state machine, PCM format, packet counter, end-of-stream flag,
-    /// pending output, and the required-output-bytes counter). The Tremor block,
-    /// DSP, and codebook arenas are freed and then re-allocated from the next stream's
-    /// setup, because their sizes depend on that stream's codebooks, block size, and
-    /// channel count. The Ogg demuxer's packet-assembly buffer is kept and reused. The
-    /// next decode() can therefore still return OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED
+    /// pending output, and the required-output-bytes counter).
+    ///
+    /// The large working buffers are kept: the Ogg demuxer's packet-assembly buffer
+    /// and Tremor's block and DSP arenas. The next stream reuses each arena when it
+    /// is large enough and replaces it with a larger one otherwise, so a run of
+    /// streams with the same or smaller block size and channel count allocates them
+    /// once. The setup structures and codebook tables are freed and rebuilt from the
+    /// next stream's setup header, since they depend on its codebooks. The next
+    /// decode() can therefore still return OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED
     /// if memory is unavailable.
     ///
     /// User configuration is preserved across the reset:
@@ -343,9 +347,8 @@ public:
     /// - Raw channel selection (constructor `roles`/`count` parameters)
     ///
     /// After this call the decoder behaves like a freshly constructed
-    /// OggVorbisDecoder, except that the demuxer buffer and the preserved
-    /// configuration above are retained. To fully release memory, destroy
-    /// the decoder instance.
+    /// OggVorbisDecoder, except that the buffers and configuration above are
+    /// retained. To release all memory, destroy the decoder instance.
     void reset();
 
     // ========================================

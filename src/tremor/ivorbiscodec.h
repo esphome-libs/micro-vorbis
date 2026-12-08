@@ -137,7 +137,8 @@ typedef struct vorbis_dsp_state{
      _vorbis_dsp_arena_compute_size() in block.c and filled by bump allocation
      during _vds_init, collapsing dozens-to-thousands of small mallocs into
      one. This is the entire DSP heap footprint: vorbis_dsp_clear releases it
-     in a single free. */
+     in a single free, and vorbis_dsp_clear_retain keeps it for the next
+     stream's vorbis_synthesis_init_ex. */
   void  *setup_arena_data;      /* Pre-allocated arena buffer */
   long   setup_arena_capacity;  /* Total arena size in bytes */
   long   setup_arena_used;      /* Current bump pointer offset */
@@ -192,9 +193,16 @@ typedef struct vorbis_block{
 extern void     vorbis_info_init(vorbis_info *vi);
 extern void     vorbis_info_clear(vorbis_info *vi);
 
+/* microVorbis: vorbis_block_init and vorbis_synthesis_init_ex take a zeroed
+   struct or one left by the matching clear call. The _retain clears reset the
+   struct for a new stream but keep its arena allocation; the next init reuses
+   it when it is large enough and replaces it otherwise. The plain clears free
+   the arena. */
 extern int      vorbis_block_init(vorbis_dsp_state *v, vorbis_block *vb);
 extern int      vorbis_block_clear(vorbis_block *vb);
+extern void     vorbis_block_clear_retain(vorbis_block *vb);
 extern void     vorbis_dsp_clear(vorbis_dsp_state *v);
+extern void     vorbis_dsp_clear_retain(vorbis_dsp_state *v);
 
 /* Vorbis PRIMITIVES: synthesis layer *******************************/
 extern int      vorbis_synthesis_headerin(vorbis_info *vi,ogg_packet *op);

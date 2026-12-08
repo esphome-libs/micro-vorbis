@@ -79,9 +79,10 @@ typedef struct{
      struct, so mapping0's own arena contribution stays zero. Safe to cache on
      the info struct: a given vorbis_info_floor0/codec_setup_info is used by
      exactly one vorbis_dsp_state over its lifetime (one vorbis_synthesis_init_ex
-     call per parsed header), and the setup arena these pointers reference is
-     torn down together with the info struct (vorbis_dsp_clear then
-     vorbis_info_clear), so there is no cross-instance dangling-pointer risk.
+     call per parsed header), and the setup arena contents these pointers
+     reference are torn down together with the info struct (vorbis_dsp_clear or
+     vorbis_dsp_clear_retain, then vorbis_info_clear), so there is no
+     cross-instance dangling-pointer risk.
      NULL until mapping0_look runs (never read before then - b->mode[] is
      fully built in _vds_init before any packet is decoded). */
   void *look_cache[2];

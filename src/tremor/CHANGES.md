@@ -278,6 +278,10 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   block arena holds no PCM. `_vorbis_block_alloc`'s NULL return is not
   checked on the decode path, so the size must be exact. `vorbis_block_init`
   returns `-1` on arena allocation failure (master always returned `0`).
+  `vorbis_block_clear_retain` (fork-only) resets the block for a new stream but
+  keeps the arena; `vorbis_block_init` reuses a kept arena that is large enough
+  and frees and replaces a smaller one, so it now requires a zeroed or cleared
+  `vorbis_block` (master overwrote whatever it was given).
   `_vorbis_block_alloc` and `_vorbis_block_ripcord` are `static inline` in
   `block.h`.
 - **`ARENA_STACK` macro** (`block.h`) replaces decode-path `alloca` for
@@ -310,6 +314,10 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   - `vorbis_dsp_clear` is a single `_ogg_free(setup_arena_data)`; the backend
     `free_look` hooks are no-ops. `_vds_init` returns `-1` if the arena
     allocation fails. Codebooks are separate: they belong to `vorbis_info`.
+  - `vorbis_dsp_clear_retain` (fork-only) resets the state for a new stream but
+    keeps the arena; `_vds_init` reuses a kept arena that is large enough and
+    frees and replaces a smaller one, so `vorbis_synthesis_init_ex` requires a
+    zeroed or cleared `vorbis_dsp_state`.
 - **No look layer for residue, floor1, or mapping0** (`backends.h`,
   `res012.c`, `floor1.c`, `mapping0.c`): every decode-time precompute lives
   in the parsed setup struct, built at unpack (lowmem's approach, written

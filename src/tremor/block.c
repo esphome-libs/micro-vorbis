@@ -177,14 +177,28 @@ static long _vorbis_arena_compute_size(vorbis_info *vi){
   return size;
 }
 
+/* vb must be zeroed, or left by vorbis_block_clear or vorbis_block_clear_retain.
+   An arena kept by vorbis_block_clear_retain is reused when it holds this
+   stream's arena; a smaller one is freed and replaced. The arena's contents
+   need no reset: every block allocation is written before it is read. */
 int vorbis_block_init(vorbis_dsp_state *v, vorbis_block *vb){
   long arena_size;
+  void *arena=vb->arena_data;
+  long capacity=vb->arena_capacity;
   memset(vb,0,sizeof(*vb));
   vb->vd=v;
   arena_size=_vorbis_arena_compute_size(v->vi);
-  vb->arena_data=_ogg_malloc(arena_size);
-  if(!vb->arena_data) return -1;
-  vb->arena_capacity=arena_size;
+  if(arena && capacity<arena_size){
+    _ogg_free(arena);
+    arena=NULL;
+  }
+  if(!arena){
+    arena=_ogg_malloc(arena_size);
+    if(!arena) return -1;
+    capacity=arena_size;
+  }
+  vb->arena_data=arena;
+  vb->arena_capacity=capacity;
   vb->arena_used=0;
   return 0;
 }
@@ -193,6 +207,16 @@ int vorbis_block_clear(vorbis_block *vb){
   if(vb->arena_data) _ogg_free(vb->arena_data);
   memset(vb,0,sizeof(*vb));
   return 0;
+}
+
+/* Like vorbis_block_clear, but keeps the arena allocation for the next
+   vorbis_block_init to reuse. vorbis_block_clear frees it. */
+void vorbis_block_clear_retain(vorbis_block *vb){
+  void *arena=vb->arena_data;
+  long capacity=vb->arena_capacity;
+  memset(vb,0,sizeof(*vb));
+  vb->arena_data=arena;
+  vb->arena_capacity=capacity;
 }
 
 /* Extra bytes added to the computed DSP setup arena size as defensive slack.
@@ -278,15 +302,27 @@ static ogg_int64_t _vorbis_dsp_arena_compute_size(vorbis_dsp_state *v,const unsi
   return size;
 }
 
+/* v must be zeroed, or left by vorbis_dsp_clear or vorbis_dsp_clear_retain. An
+   arena kept by vorbis_dsp_clear_retain is reused when it holds this stream's
+   arena; a smaller one is freed and replaced. Reuse needs no zeroing: the arena
+   carries over garbage just as a fresh _ogg_malloc would, and every allocation
+   that must start zeroed goes through _vorbis_setup_calloc. */
 static int _vds_init(vorbis_dsp_state *v,vorbis_info *vi,const unsigned char *keep){
   int i;
   ogg_int64_t arena_size;
+  long arena_need;
+  void *arena;
+  long capacity;
   codec_setup_info *ci=(codec_setup_info *)vi->codec_setup;
   private_state *b=NULL;
 
   if(ci==NULL) return 1;
 
+  arena=v->setup_arena_data;
+  capacity=v->setup_arena_capacity;
   memset(v,0,sizeof(*v));
+  v->setup_arena_data=arena;
+  v->setup_arena_capacity=capacity;
   v->vi=vi;
 
   /* Codebooks must already be unpacked (done in vorbis_book_unpack during header
@@ -306,10 +342,18 @@ static int _vds_init(vorbis_dsp_state *v,vorbis_info *vi,const unsigned char *ke
      _ogg_malloc NULL check below. */
   if(arena_size<0 || arena_size>DSP_ARENA_MAX_BYTES-DSP_ARENA_SAFETY)
     return -1;
-  v->setup_arena_data=_ogg_malloc((long)arena_size+DSP_ARENA_SAFETY);
-  if(!v->setup_arena_data)
-    return -1;
-  v->setup_arena_capacity=(long)arena_size+DSP_ARENA_SAFETY;
+  arena_need=(long)arena_size+DSP_ARENA_SAFETY;
+  if(v->setup_arena_data && v->setup_arena_capacity<arena_need){
+    _ogg_free(v->setup_arena_data);
+    v->setup_arena_data=NULL;
+    v->setup_arena_capacity=0;
+  }
+  if(!v->setup_arena_data){
+    v->setup_arena_data=_ogg_malloc(arena_need);
+    if(!v->setup_arena_data)
+      return -1;
+    v->setup_arena_capacity=arena_need;
+  }
   v->setup_arena_used=0;
 
   b=(private_state *)(v->backend_state=_vorbis_setup_calloc(v,1,sizeof(*b)));
@@ -403,6 +447,18 @@ void vorbis_dsp_clear(vorbis_dsp_state *v){
     if(v->setup_arena_data)_ogg_free(v->setup_arena_data);
 
     memset(v,0,sizeof(*v));
+  }
+}
+
+/* Like vorbis_dsp_clear, but keeps the setup arena allocation for the next
+   vorbis_synthesis_init_ex to reuse. vorbis_dsp_clear frees it. */
+void vorbis_dsp_clear_retain(vorbis_dsp_state *v){
+  if(v){
+    void *arena=v->setup_arena_data;
+    long capacity=v->setup_arena_capacity;
+    memset(v,0,sizeof(*v));
+    v->setup_arena_data=arena;
+    v->setup_arena_capacity=capacity;
   }
 }
 

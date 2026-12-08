@@ -15,7 +15,8 @@
  Included from os.h after ogg/os_types.h defines the default _ogg_malloc
  etc. macros. On ESP32, undefines them and replaces with heap_caps-based
  versions controlled by Kconfig memory placement options. On host builds,
- this header is a no-op and the standard malloc/free macros remain.
+ this header is a no-op and the standard malloc/free macros remain, unless
+ MICRO_VORBIS_TEST_ALLOC_HOOKS routes them to the unit tests' counters.
 
  ********************************************************************/
 
@@ -150,6 +151,32 @@ static inline void* _vorbis_codebook_calloc(size_t count, size_t size) {
 #define _ogg_codebook_malloc _vorbis_codebook_malloc
 #define _ogg_codebook_calloc _vorbis_codebook_calloc
 
-#endif /* ESP_PLATFORM */
+#elif defined(MICRO_VORBIS_TEST_ALLOC_HOOKS)
+/* Host unit tests: route Tremor's allocations through functions the test binary
+   defines, so the tests can count them (tests/test_ogg_vorbis_decoder.cpp). The
+   codebook macros in os.h expand to these too. */
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+void *micro_vorbis_test_malloc(size_t size);
+void *micro_vorbis_test_calloc(size_t count, size_t size);
+void *micro_vorbis_test_realloc(void *ptr, size_t size);
+void micro_vorbis_test_free(void *ptr);
+#ifdef __cplusplus
+}
+#endif
+
+#undef _ogg_malloc
+#undef _ogg_calloc
+#undef _ogg_realloc
+#undef _ogg_free
+#define _ogg_malloc micro_vorbis_test_malloc
+#define _ogg_calloc micro_vorbis_test_calloc
+#define _ogg_realloc micro_vorbis_test_realloc
+#define _ogg_free micro_vorbis_test_free
+
+#endif /* ESP_PLATFORM / MICRO_VORBIS_TEST_ALLOC_HOOKS */
 
 #endif /* _CUSTOM_ALLOCATOR_H */
