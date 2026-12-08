@@ -196,8 +196,8 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 - **`mdct_unroll_lap`** reconstructs, windows, and overlap-adds the current
   half-transform against the previous block's saved tail, writing
   `[start,end)` samples of the frame at the given stride. It runs once per
-  readout chunk from `vorbis_synthesis_lapout()`, so a partial or retried
-  read replays the same reconstruction.
+  readout chunk from `vorbis_synthesis_lapout()`, so a read split across calls
+  reconstructs each sample once, at any `[start,end)` within the frame.
 - **Two fixes relative to lowmem** (`mdct.c`):
   - `mdct_unroll_lap`'s cross-lap for the negated-mirror region computes
     `+ MULT31(-*l,*wL++)` instead of lowmem's `- MULT31(*l,*wL++)`. `MULT31`

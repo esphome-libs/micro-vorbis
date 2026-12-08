@@ -69,7 +69,9 @@ void vorbis_decode_example(const uint8_t *ogg_data, size_t ogg_size) {
     const uint8_t *input_ptr = ogg_data;
     size_t input_len = ogg_size;
 
-    while (input_len > 0) {
+    // Keep calling after the input is used up while output is pending: a file with more
+    // than two channels can have packets larger than pcm_buffer, which go out across calls
+    while (input_len > 0 || decoder.get_pending_bytes() > 0) {
         size_t bytes_consumed, bytes_written;
 
         micro_vorbis::OggVorbisResult result = decoder.decode(
@@ -78,9 +80,7 @@ void vorbis_decode_example(const uint8_t *ogg_data, size_t ogg_size) {
             bytes_consumed, bytes_written
         );
 
-        // result < 0 is an error; result >= 0 is success/informational. pcm_buffer is big enough
-        // for any stereo stream, so OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL never fires
-        // here; size buffers smaller than max_output_bytes() to handle that recoverable error.
+        // result < 0 is an error; result >= 0 is success/informational (see Small Output Buffers)
         if (result < 0) {
             ESP_LOGE(TAG, "Decode error: %d", result);
             break;
@@ -109,6 +109,39 @@ void vorbis_decode_example(const uint8_t *ogg_data, size_t ogg_size) {
 
 See the [decode benchmark example](examples/decode_benchmark) for a complete ESP-IDF example with performance measurements.
 
+### Small Output Buffers
+
+The output buffer may be smaller than a packet's output, down to one frame (`num_channels() * 2` bytes). `decode()` then outputs as many whole frames as fit and returns `OGG_VORBIS_DECODER_SUCCESS`. The following calls output the rest of that packet, consuming no input (`bytes_consumed` is 0), until `get_pending_bytes()` is 0; then decoding continues with the next packet. A call never starts the next packet, so each call that outputs either fills the buffer or finishes the packet. Each packet is decoded once; the later calls only window and overlap-add the next part of it. `OGG_VORBIS_DECODER_NEED_MORE_DATA` and `OGG_VORBIS_DECODER_END_OF_STREAM` are returned only once nothing is pending.
+
+**Drain after the last input.** The last packet's input is consumed by the call that decodes it, so a loop that stops as soon as its input runs out loses whatever part of that packet did not fit. Once all input has been fed, keep calling with no new input (`input_len` 0; `input` may be null) until `decode()` returns `OGG_VORBIS_DECODER_NEED_MORE_DATA` or `OGG_VORBIS_DECODER_END_OF_STREAM`. While input remains, `NEED_MORE_DATA` only means the call produced no audio (a header or a packet that outputs nothing), so keep feeding:
+
+```cpp
+// A 256-frame stereo buffer, whatever the stream's block size
+int16_t pcm_buffer[256 * 2];
+
+// Feed the input; each call returns at most 256 frames
+while (true) {
+    size_t bytes_consumed = 0, bytes_written = 0;
+    auto result = decoder.decode(input_ptr, input_len,
+                                 reinterpret_cast<uint8_t*>(pcm_buffer), sizeof(pcm_buffer),
+                                 bytes_consumed, bytes_written);
+    input_ptr += bytes_consumed;
+    input_len -= bytes_consumed;
+    if (result < 0) {
+        break;  // handle the error; some errors consume no input, so don't just loop again
+    }
+    write_pcm(pcm_buffer, bytes_written);
+    if (result == micro_vorbis::OGG_VORBIS_DECODER_END_OF_STREAM) {
+        break;  // everything decoded and written
+    }
+    if (result == micro_vorbis::OGG_VORBIS_DECODER_NEED_MORE_DATA && input_len == 0) {
+        break;  // all input fed and nothing pending; when streaming, refill and continue
+    }
+}
+```
+
+With a buffer of `get_pcm_format().max_output_bytes()`, nothing is ever pending, and loops written for earlier versions need no change.
+
 ### Host Platform Usage
 
 See the [vorbis_to_wav example](host_examples/vorbis_to_wav) for a complete working example that converts Ogg Vorbis files to WAV format.
@@ -121,14 +154,15 @@ See the [vorbis_to_wav example](host_examples/vorbis_to_wav) for a complete work
 | ------ | ----------- |
 | `OggVorbisDecoder(uint8_t channels = 0, bool enable_crc = false)` | Smart-downmix decoder. `channels`: 0 = stream default, 1 = mono, 2 = stereo; any other value uses the stream's channel count. |
 | `OggVorbisDecoder(const SpeakerRole* roles, uint8_t count, bool enable_crc = false)` | Raw channel-selecting decoder; output channel `i` is fed by the source channel matching `roles[i]`. |
-| `OggVorbisResult decode(const uint8_t* input, size_t input_len, uint8_t* output, size_t output_size_bytes, size_t& bytes_consumed, size_t& bytes_written)` | Decode input bytes to interleaved 16-bit PCM; returns an informational code (`>= 0`) or an error (`< 0`). |
+| `OggVorbisResult decode(const uint8_t* input, size_t input_len, uint8_t* output, size_t output_size_bytes, size_t& bytes_consumed, size_t& bytes_written)` | Decode input bytes to interleaved 16-bit PCM; returns an informational code (`>= 0`) or an error (`< 0`). `input` may be null when `input_len` is 0. `output_size_bytes` is at least one frame, recommended `max_output_bytes()`; see [Small Output Buffers](#small-output-buffers). |
 | `void reset()` | Reset decoder state for a new stream. Configuration and the demuxer buffer are kept; the next stream re-allocates Tremor state. |
-| `size_t get_required_output_bytes() const` | Exact byte count (all channels) the last audio packet needs; 0 before the first audio packet. |
+| `size_t get_required_output_bytes() const` | Byte count (all channels) of the last audio packet's whole output, the buffer size that takes it in one call; 0 before the first audio packet. |
+| `size_t get_pending_bytes() const` | Decoded output not yet written, in bytes (all channels); nonzero only with a buffer smaller than a packet's output. |
 | `const PcmFormat& get_pcm_format() const` | Output PCM format (sample rate, channels, bit depth) after `OGG_VORBIS_DECODER_STREAM_INFO_READY`. |
 
 Both constructors defer all allocations to `decode()`. The OggDemuxer buffer is allocated on the first `decode()` call; the Tremor decoder state and codebook tables are allocated as the three header packets are processed, which can span several `decode()` calls when input arrives in small chunks. The smart-downmix constructor folds surround layouts to stereo per ITU-R BS.775: center/surround at -3 dB relative to the fronts, LFE dropped, and the mix normalized so a full-scale fold cannot clip (4.6-9.9 dB of attenuation, depending on the source layout). The raw channel-selecting constructor feeds each output channel unmixed at unity gain; `count` is 1-8 (an invalid count falls back to the stream's channel count), and a role absent from the file's layout emits silence.
 
-Buffer sizing is expressed in bytes, matching the `uint8_t*` output buffer: `output_size_bytes` and `bytes_written` share that unit directly. `bytes_written` is the total across all channels (a stereo block of 1024 frames yields 2048 samples => 4096 bytes). When the output buffer is at least `get_pcm_format().max_output_bytes()` bytes, `decode()` never returns `OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL`; after that error, `get_required_output_bytes()` gives the exact byte count the last packet needs before retrying (0 before the first audio packet). Use `get_pcm_format().is_valid()` to check whether the format has been parsed.
+Buffer sizing is expressed in bytes, matching the `uint8_t*` output buffer: `output_size_bytes` and `bytes_written` share that unit directly. `bytes_written` is the total across all channels (a stereo block of 1024 frames yields 2048 samples => 4096 bytes). The output buffer must hold at least one frame (`num_channels() * 2` bytes) once decoding begins; a smaller one returns `OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL` and consumes nothing. A buffer of `get_pcm_format().max_output_bytes()` bytes takes every packet's whole output in one call. Use `get_pcm_format().is_valid()` to check whether the format has been parsed.
 
 `OggVorbisDecoder` is not thread-safe. Use each instance from a single task, or add external synchronization.
 
@@ -140,23 +174,23 @@ Describes the decoder's output (after any downmix or channel selection), availab
 | ------ | ----------- |
 | `bits_per_sample()` | Output bit depth (always 16; Tremor emits 16-bit signed PCM) |
 | `bytes_per_sample()` | Output bytes per sample (always 2) |
-| `max_output_bytes()` | Safe output buffer size, in bytes, for one `decode()` call (all channels) |
+| `max_output_bytes()` | Output buffer size, in bytes (all channels), that takes any packet's whole output in one `decode()` call; the recommended size |
 | `num_channels()` | Output channel count (1 = mono, 2 = stereo, etc.) |
 | `sample_rate()` | Sample rate in Hz (e.g., 44100, 48000) |
 | `is_valid()` | Whether the format has been parsed |
 
 ### `OggVorbisResult`
 
-Non-negative values (>= 0) are success/informational states; negative values are errors. Check `result < 0` to detect errors. One error, `OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL`, is recoverable: resize the output buffer and retry.
+Non-negative values (>= 0) are success/informational states; negative values are errors. Check `result < 0` to detect errors. One error, `OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL`, is recoverable: pass a buffer of at least one frame and retry.
 
 | Code | Value | Description |
 | ---- | ----- | ----------- |
-| `OGG_VORBIS_DECODER_SUCCESS` | `0` | An audio frame was decoded. Check `bytes_written` for the byte count. |
+| `OGG_VORBIS_DECODER_SUCCESS` | `0` | Audio was output: a whole packet, or with a smaller buffer, the part that fit. Check `bytes_written` for the byte count. |
 | `OGG_VORBIS_DECODER_STREAM_INFO_READY` | `1` | All three Vorbis headers parsed; the PCM format (sample rate, channels) is available. |
-| `OGG_VORBIS_DECODER_NEED_MORE_DATA` | `2` | No audio produced this call; feed more input data. |
-| `OGG_VORBIS_DECODER_END_OF_STREAM` | `3` | Stream fully decoded; no more audio frames. |
-| `OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL` | `-1` | Output buffer too small (recoverable). Call `get_required_output_bytes()` and retry. |
-| `OGG_VORBIS_DECODER_ERROR_INPUT_INVALID` | `-2` | Invalid Ogg or Vorbis stream structure. |
+| `OGG_VORBIS_DECODER_NEED_MORE_DATA` | `2` | No audio produced this call and none pending; call again with the rest of the input, or more input once it is used up. |
+| `OGG_VORBIS_DECODER_END_OF_STREAM` | `3` | Stream fully decoded and output; no more audio. |
+| `OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL` | `-1` | Output buffer smaller than one frame (recoverable). Nothing was consumed; retry with a larger buffer. |
+| `OGG_VORBIS_DECODER_ERROR_INPUT_INVALID` | `-2` | Invalid Ogg or Vorbis stream structure, or a null `input` with a nonzero `input_len`. |
 | `OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED` | `-3` | Memory allocation failed. |
 | `OGG_VORBIS_DECODER_ERROR_DECODE_FAILED` | `-4` | Vorbis decode failed (corrupted or invalid packet). |
 
@@ -239,7 +273,7 @@ This is useful for sound systems where each device plays one channel of a multic
 
 ## Testing
 
-The wrapper is covered by a ctest suite (`tests/`) that decodes oggenc-generated fixtures and checks output against self-consistent references: chunked streaming at adversarial chunk sizes, buffer-too-small recovery, reset, smart-downmix, raw channel selection, error codes, and CRC validation.
+The wrapper is covered by a ctest suite (`tests/`) that decodes oggenc-generated fixtures and checks output against self-consistent references: chunked streaming at adversarial chunk sizes, output across calls with small output buffers, reset, smart-downmix, raw channel selection, error codes, and CRC validation.
 
 ```bash
 cd tests
@@ -253,6 +287,12 @@ Fixtures are checked into `tests/data/`; regenerate them with `tests/generate_te
 cd host_examples/vorbis_to_wav
 cmake -DENABLE_SANITIZERS=ON -B build && cmake --build build
 ./build/vorbis_to_wav input.ogg output.wav
+```
+
+`--output-frames <n>` gives `decode()` an output buffer of `n` frames (1 to 4096) instead of a whole packet's, and `--chunk-size <bytes>` sets how much input each call is fed. `test_partial_output.py` decodes every fixture with a range of both and checks that the WAV files match the whole-buffer decode byte for byte:
+
+```bash
+python3 test_partial_output.py --decoder build/vorbis_to_wav
 ```
 
 Add `-DENABLE_WERROR=ON` to either cmake command to treat warnings as errors (off by default). A libFuzzer harness lives in [tests/fuzz/](tests/fuzz/) for fuzzing the streaming decoder; see its README for build and run instructions.

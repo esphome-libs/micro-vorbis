@@ -211,15 +211,14 @@ static DecodeResult decode_full_file(const uint8_t* audio_data, size_t audio_siz
 
         int64_t frame_time = esp_timer_get_time() - frame_start;
 
-        // Advance the input before branching on the result. A buffer-too-small retry
-        // re-enters decode() to flush pending PCM and reports bytes_consumed == 0, so
-        // advancing here keeps the position correct instead of dropping the bytes the
-        // failed call already consumed.
+        // Advance the input before branching on the result, so every path below sees
+        // the position after this call.
         input_ptr += bytes_consumed;
         input_remaining -= bytes_consumed;
 
         // Once all headers are parsed, record setup time and allocate PCM buffer sized to
-        // the stream's long block size (a safe upper bound on output per decode() call).
+        // take any packet's whole output in one call, so nothing is ever left pending
+        // and each timed call decodes and outputs one whole packet.
         // pcm_buffer holds int16_t, so convert the byte bound to an element count.
         if (decode_result == micro_vorbis::OGG_VORBIS_DECODER_STREAM_INFO_READY) {
             result.setup_time_us = esp_timer_get_time() - iteration_start;
@@ -254,23 +253,16 @@ static DecodeResult decode_full_file(const uint8_t* audio_data, size_t audio_siz
             break;
         }
 
-        // Check for errors (informational codes are >= 0)
+        // Check for errors (informational codes are >= 0). ERROR_OUTPUT_BUFFER_TOO_SMALL
+        // means a buffer under one frame, which the buffer sized above never is.
         if (decode_result < 0) {
-            // Handle buffer too small by resizing and retrying
-            if (decode_result == micro_vorbis::OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL) {
-                size_t required_elements = decoder.get_required_output_bytes() / sizeof(int16_t);
-                ESP_LOGI(TAG, "Resizing PCM buffer from %zu to %zu samples", pcm_buffer.size(),
-                         required_elements);
-                pcm_buffer.resize(required_elements);
-                continue;  // Retry decode with larger buffer
-            }
             result.success = false;
             break;
         }
 
-        // Stall guard: bail only when the decoder made no progress. A buffer-too-small
-        // retry returns bytes_consumed == 0 while flushing pending PCM (bytes_written > 0),
-        // so require both to be zero before aborting.
+        // Stall guard: bail only when the decoder made no progress. A call that writes
+        // pending output returns bytes_consumed == 0 with bytes_written > 0, so require
+        // both to be zero before aborting.
         if (bytes_consumed == 0 && bytes_written == 0 && input_remaining > 0) {
             result.success = false;
             break;

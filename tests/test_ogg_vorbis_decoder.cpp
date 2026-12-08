@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -93,9 +94,9 @@ struct DecodeOutput {
 // Drive a decoder over `data`, offering at most `chunk` input bytes per call
 // (simulating streamed input; the window grows if the decoder makes no
 // progress, as a real ring buffer would accumulate). If `tiny_buf_bytes` is
-// nonzero, every fresh packet is first offered that many output bytes, and on
-// ERROR_OUTPUT_BUFFER_TOO_SMALL the call is retried with exactly the reported
-// required size - exercising the pending-PCM recovery path on every frame.
+// nonzero, every call after STREAM_INFO_READY is offered that many output bytes,
+// so packets go out across several calls. On ERROR_OUTPUT_BUFFER_TOO_SMALL the call
+// is retried with the reported required size.
 static DecodeOutput decode_stream(OggVorbisDecoder& dec, const uint8_t* data, size_t len,
                                   size_t chunk = SIZE_MAX, size_t tiny_buf_bytes = 0) {
     DecodeOutput out;
@@ -271,27 +272,27 @@ static bool test_small_output_buffer_recovery() {
     DecodeOutput ref = reference_decode("stereo_44100.ogg");
     CHECK(!ref.errored);
 
-    // Offer every packet a 64-byte buffer first: smaller than any Vorbis block
-    // (min 64 frames/channel), so every frame must take the TOO_SMALL ->
-    // retry-with-required path, including the final frame on the EOS packet.
+    // Offer every call a 64-byte buffer (16 stereo frames): smaller than any Vorbis
+    // packet's output, so every packet goes out across several calls, including the
+    // last one on the EOS packet. A buffer of at least one frame never reports TOO_SMALL.
     {
         OggVorbisDecoder dec;
         DecodeOutput out = decode_file(dec, "stereo_44100.ogg", SIZE_MAX, 64);
         CHECK(!out.errored);
         CHECK(out.eos);
-        CHECK(out.too_small_events > 0);
-        CHECK_EQ(out.too_small_events, out.success_events);
+        CHECK_EQ(out.too_small_events, 0);
+        CHECK(out.success_events > ref.success_events);
         CHECK(outputs_equal(ref, out));
     }
 
-    // Same again with small input chunks: tiny-buffer recovery interleaved
-    // with incremental input must still reproduce the reference exactly.
+    // Same again with small input chunks: partial output interleaved with
+    // incremental input must still reproduce the reference exactly.
     {
         OggVorbisDecoder dec;
         DecodeOutput out = decode_file(dec, "stereo_44100.ogg", 17, 64);
         CHECK(!out.errored);
         CHECK(out.eos);
-        CHECK_EQ(out.too_small_events, out.success_events);
+        CHECK_EQ(out.too_small_events, 0);
         CHECK(outputs_equal(ref, out));
     }
     return true;
@@ -839,6 +840,459 @@ static bool test_out_of_range_mode_rejected() {
 }
 
 // ============================================================================
+// Partial output
+// ============================================================================
+
+// Decoder configuration for the partial-output tests. OggVorbisDecoder is neither
+// copyable nor movable, so each run builds its own from this.
+struct DecoderConfig {
+    uint8_t channels{0};                // downmix target: 0 = the file's channel count
+    const SpeakerRole* roles{nullptr};  // raw channel selection, used when count > 0
+    uint8_t count{0};
+};
+
+static std::unique_ptr<OggVorbisDecoder> make_decoder(const DecoderConfig& cfg) {
+    if (cfg.count > 0) {
+        return std::make_unique<OggVorbisDecoder>(cfg.roles, cfg.count);
+    }
+    return std::make_unique<OggVorbisDecoder>(cfg.channels);
+}
+
+// How big an output buffer each call of a partial-output decode is offered
+struct PartialPlan {
+    size_t frames{1};       // fixed buffer size in frames (unless below_max or vary)
+    bool below_max{false};  // one frame less than max_output_bytes(): splits long packets by one
+    bool vary{false};       // a different size every call, 1 to max + 8 frames
+    bool odd_bytes{true};   // on odd calls, add frame_bytes - 1 bytes that hold no whole frame
+    bool null_when_pending{false};  // pass a null input with no bytes while output is pending
+};
+
+// Pseudo-random sequence for the varying buffer sizes (deterministic across runs)
+static uint32_t next_random(uint32_t& state) {
+    state = state * 1664525U + 1013904223U;
+    return state >> 8;
+}
+
+// Decode `data` offering at most `chunk` input bytes per call and the output sizes of
+// `plan`, checking the partial-output contract on every call:
+// - every call writes whole frames, never more than the buffer holds, and nothing past it
+// - a call with output pending returns SUCCESS, consumes nothing and writes
+//   min(pending, room), leaving exactly the rest pending
+// - a call that outputs either fills the buffer or finishes the packet, and never
+//   writes more than one packet's output (get_required_output_bytes())
+// - NEED_MORE_DATA and END_OF_STREAM come only with nothing pending
+// After the last input, the loop keeps calling with a null input and no bytes,
+// exercising the drain path, until NEED_MORE_DATA or END_OF_STREAM.
+static bool decode_partial(OggVorbisDecoder& dec, const std::vector<uint8_t>& data, size_t chunk,
+                           const PartialPlan& plan, DecodeOutput& out) {
+    std::vector<uint8_t> buf;  // sized after STREAM_INFO_READY
+    size_t frame_bytes = 0;
+    size_t max_bytes = 0;
+    size_t off = 0;
+    size_t window = chunk;
+    uint32_t rng = 12345;
+
+    const size_t max_calls = 64 * (data.size() + 1024) + size_t{4} * 1024 * 1024;
+    for (size_t call = 0; call < max_calls; call++) {
+        const size_t pending_before = dec.get_pending_bytes();
+
+        // Input: the next window, or a null input with no bytes once the input is used up
+        // (and, if the plan asks, whenever output is pending)
+        const uint8_t* in = nullptr;
+        size_t in_len = 0;
+        if (off < data.size() && (!plan.null_when_pending || pending_before == 0)) {
+            in = data.data() + off;
+            in_len = std::min(window, data.size() - off);
+        }
+
+        // Output: nothing during header parsing, then the plan's size
+        uint8_t* out_ptr = nullptr;
+        size_t out_size = 0;
+        if (frame_bytes != 0) {
+            size_t frames = plan.frames;
+            if (plan.below_max) {
+                frames = max_bytes / frame_bytes - 1;
+            } else if (plan.vary) {
+                frames = 1 + next_random(rng) % (max_bytes / frame_bytes + 8);
+            }
+            out_size = frames * frame_bytes;
+            if (plan.odd_bytes && (call & 1) != 0) {
+                out_size += frame_bytes - 1;
+            }
+            out_ptr = buf.data();
+        }
+        // Canary past the output size: catches writes beyond output_size_bytes that
+        // bytes_written does not report
+        constexpr size_t CANARY_BYTES = 64;
+        constexpr uint8_t CANARY_BYTE = 0xA5;
+        if (buf.size() < out_size + CANARY_BYTES) {
+            buf.resize(out_size + CANARY_BYTES);
+            out_ptr = frame_bytes != 0 ? buf.data() : nullptr;
+        }
+        std::memset(buf.data() + out_size, CANARY_BYTE, CANARY_BYTES);
+
+        size_t consumed = 0;
+        size_t written = 0;
+        const OggVorbisResult result = dec.decode(in, in_len, out_ptr, out_size, consumed, written);
+        off += consumed;
+        const size_t pending_after = dec.get_pending_bytes();
+
+        for (size_t i = 0; i < CANARY_BYTES; i++) {
+            CHECK_EQ(buf[out_size + i], CANARY_BYTE);
+        }
+        CHECK(consumed <= in_len);
+        CHECK(written <= out_size);
+        if (frame_bytes == 0) {
+            CHECK_EQ(written, 0);
+        } else {
+            CHECK_EQ(written % frame_bytes, 0);
+        }
+        // No buffer below is smaller than one frame
+        CHECK(result != micro_vorbis::OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL);
+
+        const size_t room = frame_bytes == 0 ? 0 : (out_size / frame_bytes) * frame_bytes;
+        if (pending_before > 0) {
+            // Leftovers first: no input read, exactly min(pending, room) written
+            CHECK_EQ(result, micro_vorbis::OGG_VORBIS_DECODER_SUCCESS);
+            CHECK_EQ(consumed, 0);
+            CHECK_EQ(written, std::min(pending_before, room));
+            CHECK_EQ(pending_after, pending_before - written);
+        } else if (written > 0) {
+            // A new packet: its whole output is what was written plus what is pending
+            CHECK_EQ(written + pending_after, dec.get_required_output_bytes());
+        }
+        if (written > 0) {
+            const bool filled_or_finished = (written == room) || (pending_after == 0);
+            CHECK(filled_or_finished);  // fills the buffer or ends the packet
+            CHECK(written <= dec.get_required_output_bytes());
+            out.success_events++;
+            const int16_t* pcm = reinterpret_cast<const int16_t*>(buf.data());
+            const size_t samples = written / sizeof(int16_t);
+            out.pcm.insert(out.pcm.end(), pcm, pcm + samples);
+        }
+        if (result == micro_vorbis::OGG_VORBIS_DECODER_NEED_MORE_DATA ||
+            result == micro_vorbis::OGG_VORBIS_DECODER_END_OF_STREAM) {
+            CHECK_EQ(pending_after, 0);
+            CHECK_EQ(written, 0);
+        }
+
+        if (result == micro_vorbis::OGG_VORBIS_DECODER_STREAM_INFO_READY) {
+            out.header_ready = true;
+            const auto& info = dec.get_pcm_format();
+            out.sample_rate = info.sample_rate();
+            out.channels = info.num_channels();
+            frame_bytes = static_cast<size_t>(info.num_channels()) * info.bytes_per_sample();
+            max_bytes = info.max_output_bytes();
+            continue;
+        }
+        if (result < 0) {
+            out.errored = true;
+            out.error = result;
+            return true;
+        }
+        if (result == micro_vorbis::OGG_VORBIS_DECODER_END_OF_STREAM) {
+            out.eos = true;
+            return true;
+        }
+        if (result == micro_vorbis::OGG_VORBIS_DECODER_NEED_MORE_DATA && consumed == 0) {
+            if (off >= data.size()) {
+                return true;  // Drained, and the input ended without an EOS page
+            }
+            window += chunk;  // No progress on a partial window: offer more input next call
+        } else {
+            window = chunk;
+        }
+    }
+    std::printf("    no progress after %zu calls\n", max_calls);
+    return false;
+}
+
+// Decode `file` with `cfg` and `plan` and compare it with the whole-buffer, all-at-once
+// decode of the same configuration, byte for byte
+static bool check_partial_matches(const char* file, const DecoderConfig& cfg, size_t chunk,
+                                  const PartialPlan& plan, const DecodeOutput& ref) {
+    std::vector<uint8_t> data = read_file(file);
+    CHECK(!data.empty());
+    std::unique_ptr<OggVorbisDecoder> dec = make_decoder(cfg);
+    DecodeOutput out;
+    if (!decode_partial(*dec, data, chunk, plan, out) || out.errored || !outputs_equal(ref, out)) {
+        std::printf("    mismatch: %s channels=%u roles=%u chunk=%zu frames=%zu below_max=%d "
+                    "vary=%d (errored=%d, ref %zu vs %zu samples)\n",
+                    file, cfg.channels, cfg.count, chunk, plan.frames, plan.below_max ? 1 : 0,
+                    plan.vary ? 1 : 0, out.errored ? 1 : 0, ref.pcm.size(), out.pcm.size());
+        return false;
+    }
+    // A buffer smaller than every packet (under 64 frames, the smallest packet's output)
+    // splits each packet across calls
+    if (plan.frames < 64 && !plan.below_max && !plan.vary) {
+        CHECK(out.success_events > ref.success_events);
+    }
+    return true;
+}
+
+static DecodeOutput reference_decode_config(const char* file, const DecoderConfig& cfg) {
+    std::unique_ptr<OggVorbisDecoder> dec = make_decoder(cfg);
+    return decode_file(*dec, file);
+}
+
+// Buffer sizes in frames for the fixed-size runs; 0 stands for one frame less than
+// max_output_bytes()
+static const size_t PARTIAL_FRAMES[] = {1, 7, 64, 65, 100, 0};
+
+static PartialPlan fixed_plan(size_t frames) {
+    PartialPlan plan;
+    plan.frames = frames;
+    plan.below_max = (frames == 0);
+    return plan;
+}
+
+static bool test_partial_output_native() {
+    struct Case {
+        const char* file;
+        bool byte_at_a_time;  // 1-byte feeding only on the small files, for sanitizer runtime
+    };
+    const Case cases[] = {
+        {"mono_44100.ogg", true},        {"stereo_8000.ogg", true},
+        {"stereo_44100.ogg", false},     {"quad_44100.ogg", false},
+        {"surround51_48000.ogg", false}, {"surround71_48000.ogg", false},
+        {"transients_44100.ogg", false},
+    };
+    const DecoderConfig native;
+    for (const Case& c : cases) {
+        DecodeOutput ref = reference_decode_config(c.file, native);
+        CHECK(!ref.errored);
+        CHECK(ref.eos);
+        for (size_t frames : PARTIAL_FRAMES) {
+            const PartialPlan plan = fixed_plan(frames);
+            CHECK(check_partial_matches(c.file, native, SIZE_MAX, plan, ref));
+            CHECK(check_partial_matches(c.file, native, 37, plan, ref));
+            if (c.byte_at_a_time) {
+                CHECK(check_partial_matches(c.file, native, 1, plan, ref));
+            }
+        }
+    }
+    return true;
+}
+
+static bool test_partial_output_varying_buffer() {
+    const char* files[] = {"stereo_44100.ogg", "surround51_48000.ogg", "stereo_8000.ogg",
+                           "transients_44100.ogg"};
+    const DecoderConfig native;
+    PartialPlan plan;
+    plan.vary = true;
+    for (const char* file : files) {
+        DecodeOutput ref = reference_decode_config(file, native);
+        CHECK(!ref.errored);
+        CHECK(check_partial_matches(file, native, SIZE_MAX, plan, ref));
+        CHECK(check_partial_matches(file, native, 37, plan, ref));
+        // Pending output is drained with a null input even while input remains
+        PartialPlan null_plan = plan;
+        null_plan.null_when_pending = true;
+        CHECK(check_partial_matches(file, native, 37, null_plan, ref));
+    }
+    CHECK(check_partial_matches("stereo_8000.ogg", native, 1, plan,
+                                reference_decode_config("stereo_8000.ogg", native)));
+    return true;
+}
+
+static bool test_partial_output_downmix_selection() {
+    const SpeakerRole fronts[] = {SpeakerRole::FL, SpeakerRole::FR};
+    // LFE is present in 5.1 but BC is not: one channel copies a plane, one is silence
+    const SpeakerRole lfe_bc[] = {SpeakerRole::LFE, SpeakerRole::BC, SpeakerRole::FC};
+    struct Case {
+        const char* file{nullptr};
+        DecoderConfig cfg;
+    };
+    const Case cases[] = {
+        {"surround51_48000.ogg", {1, nullptr, 0}},  // downmix to mono
+        {"surround71_48000.ogg", {2, nullptr, 0}},  // downmix to stereo
+        {"stereo_44100.ogg", {1, nullptr, 0}},      // stereo to mono
+        {"mono_44100.ogg", {2, nullptr, 0}},        // mono to stereo
+        {"transients_44100.ogg", {1, nullptr, 0}},  // short blocks and transitions, to mono
+        {"surround51_48000.ogg", {0, fronts, 2}},   // role selection
+        {"surround51_48000.ogg", {0, lfe_bc, 3}},   // role selection with an absent role
+    };
+    for (const Case& c : cases) {
+        DecodeOutput ref = reference_decode_config(c.file, c.cfg);
+        CHECK(!ref.errored);
+        CHECK(ref.eos);
+        for (size_t frames : PARTIAL_FRAMES) {
+            CHECK(check_partial_matches(c.file, c.cfg, SIZE_MAX, fixed_plan(frames), ref));
+        }
+        CHECK(check_partial_matches(c.file, c.cfg, 37, fixed_plan(7), ref));
+        PartialPlan vary;
+        vary.vary = true;
+        CHECK(check_partial_matches(c.file, c.cfg, 37, vary, ref));
+    }
+    return true;
+}
+
+// Last granule position in an Ogg file: the stream's length in frames when it starts at 0
+static int64_t last_granule(const std::vector<uint8_t>& data) {
+    int64_t granule = -1;
+    size_t off = 0;
+    while (off + 27 <= data.size() && std::memcmp(data.data() + off, "OggS", 4) == 0) {
+        int64_t g = 0;
+        std::memcpy(&g, data.data() + off + 6, sizeof(g));  // little-endian hosts only
+        granule = g;
+        const size_t segments = data[off + 26];
+        size_t body = 0;
+        for (size_t i = 0; i < segments && off + 27 + i < data.size(); i++) {
+            body += data[off + 27 + i];
+        }
+        off += 27 + segments + body;
+    }
+    return granule;
+}
+
+static bool test_partial_output_trimmed_streams() {
+    // stereo_44100.ogg's EOS granule cuts its last packet short (end trim).
+    // start_trim_44100.ogg (craft_start_trim.py) is the same stream with its first audio
+    // page's granule lowered by 300, so Tremor also trims the front of that page's last
+    // packet and its output starts partway into the packet.
+    const DecoderConfig native;
+    DecodeOutput plain = reference_decode_config("stereo_44100.ogg", native);
+    DecodeOutput trimmed = reference_decode_config("start_trim_44100.ogg", native);
+    CHECK(!plain.errored);
+    CHECK(!trimmed.errored);
+
+    // The end trim makes the output exactly the EOS granule long
+    std::vector<uint8_t> data = read_file("stereo_44100.ogg");
+    CHECK_EQ(plain.pcm.size() / plain.channels, last_granule(data));
+    // The start trim removes 300 frames, and the end trim is 300 frames shorter to match
+    CHECK_EQ(trimmed.pcm.size(), plain.pcm.size());
+    CHECK(trimmed.pcm != plain.pcm);
+
+    for (const char* file : {"stereo_44100.ogg", "start_trim_44100.ogg"}) {
+        const DecodeOutput& ref = (std::strcmp(file, "stereo_44100.ogg") == 0) ? plain : trimmed;
+        for (size_t frames : PARTIAL_FRAMES) {
+            CHECK(check_partial_matches(file, native, SIZE_MAX, fixed_plan(frames), ref));
+            CHECK(check_partial_matches(file, native, 37, fixed_plan(frames), ref));
+        }
+        PartialPlan vary;
+        vary.vary = true;
+        CHECK(check_partial_matches(file, native, 37, vary, ref));
+    }
+    return true;
+}
+
+// Feed `data` with a `frames`-frame buffer until some output is pending, then return.
+// off is advanced past the consumed input.
+static bool decode_until_pending(OggVorbisDecoder& dec, const std::vector<uint8_t>& data,
+                                 size_t frames, size_t& off, std::vector<uint8_t>& buf) {
+    for (int i = 0; i < 100000; i++) {
+        const auto& info = dec.get_pcm_format();
+        const size_t size = info.is_valid() ? frames * info.num_channels() * 2 : 0;
+        buf.resize(std::max<size_t>(buf.size(), size));
+        size_t consumed = 0;
+        size_t written = 0;
+        OggVorbisResult r = dec.decode(data.data() + off, data.size() - off,
+                                       size ? buf.data() : nullptr, size, consumed, written);
+        off += consumed;
+        CHECK(r >= 0);
+        CHECK(r != micro_vorbis::OGG_VORBIS_DECODER_END_OF_STREAM);
+        if (dec.get_pending_bytes() > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool test_partial_output_reset_pending() {
+    const DecodeOutput ref = reference_decode("stereo_44100.ogg");
+    const DecodeOutput ref_mono = reference_decode("mono_44100.ogg");
+    CHECK(!ref.errored);
+    CHECK(!ref_mono.errored);
+    std::vector<uint8_t> data = read_file("stereo_44100.ogg");
+    CHECK(!data.empty());
+
+    OggVorbisDecoder dec;
+    CHECK_EQ(dec.get_pending_bytes(), 0);
+    std::vector<uint8_t> buf;
+    size_t off = 0;
+    CHECK(decode_until_pending(dec, data, 7, off, buf));
+    CHECK(dec.get_pending_bytes() > 0);
+    CHECK_EQ(dec.get_pending_bytes() % 4, 0);
+
+    // reset() drops the pending output: nothing is reported or written afterwards
+    dec.reset();
+    CHECK_EQ(dec.get_pending_bytes(), 0);
+    CHECK_EQ(dec.get_required_output_bytes(), 0);
+
+    // The same decoder then decodes a different stream from its start, exactly
+    DecodeOutput mono = decode_file(dec, "mono_44100.ogg");
+    CHECK(outputs_equal(ref_mono, mono));
+
+    // ...and, after another reset with output pending, the first stream again with a
+    // small buffer
+    dec.reset();
+    off = 0;
+    CHECK(decode_until_pending(dec, data, 65, off, buf));
+    dec.reset();
+    CHECK_EQ(dec.get_pending_bytes(), 0);
+    DecodeOutput again;
+    CHECK(decode_partial(dec, data, 37, fixed_plan(65), again));
+    CHECK(outputs_equal(ref, again));
+    return true;
+}
+
+static bool test_partial_output_buffer_under_one_frame() {
+    std::vector<uint8_t> data = read_file("stereo_44100.ogg");
+    CHECK(!data.empty());
+    OggVorbisDecoder dec;
+    std::vector<uint8_t> buf(16384);
+    size_t off = 0;
+    size_t consumed = 0;
+    size_t written = 0;
+
+    // Run the headers, then offer 3 bytes, less than one stereo frame (4 bytes): TOO_SMALL
+    // before any input is read, whether or not output is pending
+    OggVorbisResult r = micro_vorbis::OGG_VORBIS_DECODER_NEED_MORE_DATA;
+    for (int i = 0; i < 1000 && r != micro_vorbis::OGG_VORBIS_DECODER_STREAM_INFO_READY; i++) {
+        r = dec.decode(data.data() + off, data.size() - off, nullptr, 0, consumed, written);
+        off += consumed;
+        CHECK(r >= 0);
+    }
+    CHECK_EQ(r, micro_vorbis::OGG_VORBIS_DECODER_STREAM_INFO_READY);
+    for (int pass = 0; pass < 2; pass++) {
+        const size_t pending = dec.get_pending_bytes();
+        CHECK_EQ(pending > 0, pass == 1);
+        consumed = 99;
+        written = 99;
+        r = dec.decode(data.data() + off, data.size() - off, buf.data(), 3, consumed, written);
+        CHECK_EQ(r, micro_vorbis::OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL);
+        CHECK_EQ(consumed, 0);
+        CHECK_EQ(written, 0);
+        CHECK_EQ(dec.get_pending_bytes(), pending);
+
+        // A null input with bytes is rejected and changes nothing either
+        r = dec.decode(nullptr, 16, buf.data(), buf.size(), consumed, written);
+        CHECK_EQ(r, micro_vorbis::OGG_VORBIS_DECODER_ERROR_INPUT_INVALID);
+        CHECK_EQ(consumed, 0);
+        CHECK_EQ(written, 0);
+        CHECK_EQ(dec.get_pending_bytes(), pending);
+
+        if (pass == 0) {
+            CHECK(decode_until_pending(dec, data, 1, off, buf));
+        }
+    }
+
+    // Exactly one frame is enough
+    const size_t pending = dec.get_pending_bytes();
+    r = dec.decode(nullptr, 0, buf.data(), 4, consumed, written);
+    CHECK_EQ(r, micro_vorbis::OGG_VORBIS_DECODER_SUCCESS);
+    CHECK_EQ(written, 4);
+    CHECK_EQ(dec.get_pending_bytes(), pending - 4);
+
+    // Before the headers, a null input with no bytes is valid and needs more data
+    OggVorbisDecoder fresh;
+    r = fresh.decode(nullptr, 0, nullptr, 0, consumed, written);
+    CHECK_EQ(r, micro_vorbis::OGG_VORBIS_DECODER_NEED_MORE_DATA);
+    CHECK_EQ(consumed, 0);
+    return true;
+}
+
+// ============================================================================
 // Runner
 // ============================================================================
 
@@ -864,6 +1318,12 @@ static const TestCase TESTS[] = {
     {"crc_validation", test_crc_validation},
     {"corrupt_audio_packet_survives", test_corrupt_audio_packet_survives},
     {"out_of_range_mode_rejected", test_out_of_range_mode_rejected},
+    {"partial_output_native", test_partial_output_native},
+    {"partial_output_varying_buffer", test_partial_output_varying_buffer},
+    {"partial_output_downmix_selection", test_partial_output_downmix_selection},
+    {"partial_output_trimmed_streams", test_partial_output_trimmed_streams},
+    {"partial_output_reset_pending", test_partial_output_reset_pending},
+    {"partial_output_buffer_under_one_frame", test_partial_output_buffer_under_one_frame},
 };
 
 int main(int argc, char* argv[]) {

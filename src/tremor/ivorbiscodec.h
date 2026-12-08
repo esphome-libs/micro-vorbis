@@ -225,8 +225,8 @@ extern int      vorbis_synthesis_pcmavail(vorbis_dsp_state *v);
 /* Reconstruct up to `samples` pending samples of channel ch into out (raw
    s7.24 int32, stride 1). Non-consuming: repeated calls return the same data
    until vorbis_synthesis_read advances the readout window, so a caller can
-   retry after an undersized output buffer without losing samples. Returns the
-   count written, or OV_EINVAL for an out-of-range or non-kept channel. */
+   read the window in pieces, across calls, and resume where it stopped. Returns
+   the count written, or OV_EINVAL for an out-of-range or non-kept channel. */
 extern int      vorbis_synthesis_lapout(vorbis_dsp_state *v,int ch,ogg_int32_t *out,int samples);
 
 extern int      vorbis_synthesis_read(vorbis_dsp_state *v,int samples);

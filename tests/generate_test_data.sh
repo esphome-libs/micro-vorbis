@@ -81,5 +81,15 @@ gen surround71_48000.ogg \
     "0.25*sin(2*PI*300*t)|0.25*sin(2*PI*500*t)|0.25*sin(2*PI*700*t)|0.25*sin(2*PI*60*t)|0.25*sin(2*PI*900*t)|0.25*sin(2*PI*1100*t)|0.25*sin(2*PI*1300*t)|0.25*sin(2*PI*1500*t)" \
     7.1 48000 1
 
+# Stereo clicks over a quiet tone: the bursts make the encoder switch to short
+# blocks, so the stream has short packets and long/short transitions (the other
+# fixtures are steady tones that use long blocks throughout)
+gen transients_44100.ogg \
+    "0.05*sin(2*PI*220*t)+0.35*sin(2*PI*1500*t)*lt(mod(t,0.3),0.015)|0.05*sin(2*PI*330*t)+0.35*sin(2*PI*2500*t)*lt(mod(t+0.1,0.3),0.015)" \
+    stereo 44100 2
+
+# Start-trimmed copy of stereo_44100.ogg (its first audio granule lowered)
+python3 craft_start_trim.py data/stereo_44100.ogg data/start_trim_44100.ogg
+
 echo "[test-data] generated:"
 ls -l data/*.ogg

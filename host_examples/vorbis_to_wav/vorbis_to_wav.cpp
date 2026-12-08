@@ -20,13 +20,32 @@
 #include "wav_writer.h"
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <vector>
+
+// Smallest --output-frames: the smallest output buffer decode() accepts
+constexpr size_t MIN_OUTPUT_FRAMES = 1;
+// Largest --output-frames: a packet outputs at most half a long block per channel, and
+// the largest legal long block is 8192, so a bigger buffer never helps
+constexpr size_t MAX_OUTPUT_FRAMES = 4096;
+// Default and largest --chunk-size (input bytes read per chunk)
+constexpr size_t DEFAULT_CHUNK_SIZE = 4096;
+constexpr size_t MAX_CHUNK_SIZE = size_t{1} << 30;
+constexpr int DECIMAL_BASE = 10;
+
+struct Options {
+    const char* input_file = nullptr;
+    const char* output_file = nullptr;
+    size_t output_frames = 0;  // Output buffer size in frames; 0 = max_output_bytes()
+    size_t chunk_size = DEFAULT_CHUNK_SIZE;
+};
 
 // Vorbis decodes multichannel audio in its own native channel order (Vorbis I
 // spec section 4.3.9), which differs from the canonical WAV/SMPTE order for 3
@@ -74,8 +93,76 @@ static ChannelLayout vorbis_channel_layout(unsigned channels) {
 }
 
 static void print_usage(const char* program_name) {
-    std::cerr << "Usage: " << program_name << " <input.ogg> <output.wav>\n";
+    std::cerr << "Usage: " << program_name
+              << " [--output-frames <n>] [--chunk-size <bytes>] <input.ogg> <output.wav>\n";
     std::cerr << "\nConverts an Ogg Vorbis file to WAV format.\n";
+    std::cerr << "\nOptions:\n";
+    std::cerr << "  --output-frames <n>    Output buffer size in frames, " << MIN_OUTPUT_FRAMES
+              << " to " << MAX_OUTPUT_FRAMES
+              << ". A buffer smaller than a packet's\n"
+                 "                         output receives it across several decode() calls.\n"
+                 "                         Default: max_output_bytes(), a whole packet.\n";
+    std::cerr << "  --chunk-size <bytes>   Input bytes read and fed per chunk, 1 to "
+              << MAX_CHUNK_SIZE << ". Default: " << DEFAULT_CHUNK_SIZE << ".\n";
+}
+
+/// Parse a decimal count in [min_value, max_value]. Rejects a sign, leading
+/// whitespace, trailing characters and overflow: strtoull() alone would turn
+/// "-1" into its maximum value.
+static bool parse_count(const char* text, size_t min_value, size_t max_value, size_t& value) {
+    if (text[0] < '0' || text[0] > '9') {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(text, &end, DECIMAL_BASE);
+    if (errno == ERANGE || *end != '\0' || parsed < min_value || parsed > max_value) {
+        return false;
+    }
+    value = static_cast<size_t>(parsed);
+    return true;
+}
+
+/// Parse the command line. Returns false (after printing why) on a bad argument.
+static bool parse_args(int argc, const char* const argv[], Options& options) {
+    const char* files[2] = {nullptr, nullptr};
+    size_t file_count = 0;
+    for (int arg = 1; arg < argc; arg++) {
+        const char* name = argv[arg];
+        if (std::strncmp(name, "--", 2) != 0) {
+            if (file_count == 2) {
+                return false;  // Too many file arguments
+            }
+            files[file_count++] = name;
+            continue;
+        }
+        if (std::strcmp(name, "--output-frames") != 0 && std::strcmp(name, "--chunk-size") != 0) {
+            std::cerr << "Error: unknown option " << name << "\n";
+            return false;
+        }
+        if (arg + 1 >= argc) {
+            std::cerr << "Error: " << name << " requires a value\n";
+            return false;
+        }
+        const char* text = argv[++arg];
+        if (std::strcmp(name, "--output-frames") == 0) {
+            if (!parse_count(text, MIN_OUTPUT_FRAMES, MAX_OUTPUT_FRAMES, options.output_frames)) {
+                std::cerr << "Error: invalid frame count '" << text << "' (must be "
+                          << MIN_OUTPUT_FRAMES << " to " << MAX_OUTPUT_FRAMES << ")\n";
+                return false;
+            }
+        } else if (!parse_count(text, 1, MAX_CHUNK_SIZE, options.chunk_size)) {
+            std::cerr << "Error: invalid chunk size '" << text << "' (must be 1 to "
+                      << MAX_CHUNK_SIZE << ")\n";
+            return false;
+        }
+    }
+    if (file_count != 2) {
+        return false;
+    }
+    options.input_file = files[0];
+    options.output_file = files[1];
+    return true;
 }
 
 static void print_error_description(micro_vorbis::OggVorbisResult result) {
@@ -99,13 +186,13 @@ static void print_error_description(micro_vorbis::OggVorbisResult result) {
 
 int main(int argc, char* argv[]) {
     try {
-        if (argc != 3) {
+        Options options;
+        if (!parse_args(argc, argv, options)) {
             print_usage(argv[0]);
             return 1;
         }
-
-        const char* input_file = argv[1];
-        const char* output_file = argv[2];
+        const char* input_file = options.input_file;
+        const char* output_file = options.output_file;
 
         // Open input file
         std::ifstream input(input_file, std::ios::binary);
@@ -118,163 +205,158 @@ int main(int argc, char* argv[]) {
         micro_vorbis::OggVorbisDecoder decoder;
 
         // Input buffer - read chunks sequentially, decoder handles buffering internally
-        const size_t chunk_size = 4096;
-        std::vector<uint8_t> input_buffer(chunk_size);
+        std::vector<uint8_t> input_buffer(options.chunk_size);
+        size_t input_len = 0;     // Bytes of the current chunk
+        size_t input_offset = 0;  // Bytes of the current chunk already consumed
+        bool input_ended = false;
 
         // Output PCM buffer. No audio is produced until the headers are parsed,
-        // so start small and size it from max_output_bytes() once the decoder
-        // reports STREAM_INFO_READY
+        // so start small and size it once the decoder reports STREAM_INFO_READY
         std::vector<int16_t> pcm_buffer(2048);
+        size_t output_bytes = pcm_buffer.size() * sizeof(int16_t);
 
         std::unique_ptr<WavWriter> wav_writer;
         ChannelLayout layout;                 // resolved once the channel count is known
         std::vector<int16_t> reorder_buffer;  // Vorbis -> WAV channel reordering scratch
-        bool reached_eos = false;
         size_t total_packets = 0;
         size_t total_bytes_read = 0;
         size_t total_bytes_consumed = 0;
         size_t decode_calls = 0;
 
-        // Process file - read chunks and feed directly to decoder
-        while (input && !reached_eos) {
-            // Read a chunk from file
-            input.read(reinterpret_cast<char*>(input_buffer.data()), chunk_size);
-            std::streamsize bytes_read = input.gcount();
+        // Decode until the end of the stream. Once the file is read, keep calling with no
+        // new input (a null input with length 0): that drains output still pending from
+        // the last packet, which a buffer smaller than a packet's output leaves behind.
+        while (true) {
+            // Refill once the current chunk is used up
+            if (input_offset == input_len && !input_ended) {
+                input.read(reinterpret_cast<char*>(input_buffer.data()),
+                           static_cast<std::streamsize>(input_buffer.size()));
+                input_len = static_cast<size_t>(input.gcount());
+                input_offset = 0;
+                total_bytes_read += input_len;
+                input_ended = (input_len == 0);
+            }
+            const uint8_t* in =
+                input_offset < input_len ? input_buffer.data() + input_offset : nullptr;
+            const size_t in_len = input_len - input_offset;
 
-            if (bytes_read == 0) {
-                break;  // EOF reached
+            size_t consumed = 0;
+            size_t bytes_written = 0;
+            decode_calls++;
+            micro_vorbis::OggVorbisResult result =
+                decoder.decode(in, in_len, reinterpret_cast<uint8_t*>(pcm_buffer.data()),
+                               output_bytes, consumed, bytes_written);
+
+            total_bytes_consumed += consumed;
+            input_offset += consumed;
+
+            // All three Vorbis headers parsed; PCM format is now available
+            if (result == micro_vorbis::OGG_VORBIS_DECODER_STREAM_INFO_READY) {
+                const auto& pcm_format = decoder.get_pcm_format();
+                uint32_t sample_rate = pcm_format.sample_rate();
+                uint8_t channels = static_cast<uint8_t>(pcm_format.num_channels());
+
+                std::cout << "Vorbis PCM format:\n";
+                std::cout << "  Sample rate: " << sample_rate << " Hz\n";
+                std::cout << "  Channels: " << static_cast<int>(channels)
+                          << (channels == 1   ? " (mono)"
+                              : channels == 2 ? " (stereo)"
+                                              : "")
+                          << "\n";
+
+                // Size the PCM buffer: by default for the worst-case packet of this
+                // stream, so each call outputs a whole packet; with --output-frames,
+                // that many frames, so packets go out across several calls.
+                output_bytes = options.output_frames > 0
+                                   ? options.output_frames * channels * sizeof(int16_t)
+                                   : pcm_format.max_output_bytes();
+                if (options.output_frames > 0) {
+                    std::cout << "  Output buffer: " << options.output_frames << " frames\n";
+                }
+                pcm_buffer.resize(output_bytes / sizeof(int16_t));
+
+                // For >2 channels, emit WAVE_FORMAT_EXTENSIBLE with a speaker
+                // mask and reorder samples into WAV order (see helper above).
+                layout = vorbis_channel_layout(channels);
+                if (layout.mask != 0) {
+                    reorder_buffer.resize(pcm_buffer.size());
+                }
+
+                // Create WAV writer with decoder's format
+                wav_writer = std::make_unique<WavWriter>(output_file, sample_rate, channels, 16,
+                                                         layout.mask);
+
+                if (!wav_writer->isOpen()) {
+                    std::cerr << "Error: Could not create output file: " << output_file << "\n";
+                    return 1;
+                }
             }
 
-            total_bytes_read += static_cast<size_t>(bytes_read);
+            // Error checking: result < 0 means error (informational codes are >= 0). Stop
+            // here: some errors consume no input, so calling again would only repeat them.
+            if (result < 0) {
+                std::cerr << "Error at byte position " << total_bytes_consumed << " in file\n";
+                std::cerr << "Decode call #" << decode_calls << ", consumed=" << consumed
+                          << ", bytes=" << bytes_written << "\n";
+                std::cerr << "Error: Decoding failed with error code: " << static_cast<int>(result);
+                print_error_description(result);
+                std::cerr << "\n";
+                return 1;
+            }
 
-            // Decode from this chunk - decoder may need multiple calls per chunk
-            size_t chunk_offset = 0;
-            while (chunk_offset < static_cast<size_t>(bytes_read)) {
-                size_t consumed = 0;
-                size_t bytes_written = 0;
+            // OGG_VORBIS_DECODER_SUCCESS yields audio; bytes_written is the total across
+            // all channels. WavWriter wants the per-channel sample count.
+            if (bytes_written > 0) {
+                // A packet's output is complete once nothing of it is pending
+                if (decoder.get_pending_bytes() == 0) {
+                    total_packets++;
+                }
 
-                decode_calls++;
+                // Write decoded samples to WAV file
+                if (wav_writer) {
+                    const uint32_t channels = decoder.get_pcm_format().num_channels();
+                    size_t samples_per_channel = bytes_written / sizeof(int16_t) / channels;
 
-                micro_vorbis::OggVorbisResult result =
-                    decoder.decode(input_buffer.data() + chunk_offset,
-                                   static_cast<size_t>(bytes_read) - chunk_offset,
-                                   reinterpret_cast<uint8_t*>(pcm_buffer.data()),
-                                   pcm_buffer.size() * sizeof(int16_t), consumed, bytes_written);
-
-                total_bytes_consumed += consumed;
-                chunk_offset += consumed;
-
-                // All three Vorbis headers parsed; PCM format is now available
-                if (result == micro_vorbis::OGG_VORBIS_DECODER_STREAM_INFO_READY) {
-                    const auto& pcm_format = decoder.get_pcm_format();
-                    uint32_t sample_rate = pcm_format.sample_rate();
-                    uint8_t channels = static_cast<uint8_t>(pcm_format.num_channels());
-
-                    std::cout << "Vorbis PCM format:\n";
-                    std::cout << "  Sample rate: " << sample_rate << " Hz\n";
-                    std::cout << "  Channels: " << static_cast<int>(channels)
-                              << (channels == 1   ? " (mono)"
-                                  : channels == 2 ? " (stereo)"
-                                                  : "")
-                              << "\n";
-
-                    // Size the PCM buffer for the worst-case frame of this stream.
-                    // pcm_buffer holds int16_t, so convert the byte bound to elements.
-                    pcm_buffer.resize(pcm_format.max_output_bytes() / sizeof(int16_t));
-
-                    // For >2 channels, emit WAVE_FORMAT_EXTENSIBLE with a speaker
-                    // mask and reorder samples into WAV order (see helper above).
-                    layout = vorbis_channel_layout(channels);
+                    const int16_t* out = pcm_buffer.data();
                     if (layout.mask != 0) {
-                        reorder_buffer.resize(pcm_buffer.size());
+                        // Reorder each interleaved frame from Vorbis channel
+                        // order into the canonical WAV order the mask declares.
+                        for (size_t frame = 0; frame < samples_per_channel; frame++) {
+                            const int16_t* src = pcm_buffer.data() + frame * channels;
+                            int16_t* dst = reorder_buffer.data() + frame * channels;
+                            for (uint32_t ch = 0; ch < channels; ch++) {
+                                dst[ch] = src[layout.order[ch]];
+                            }
+                        }
+                        out = reorder_buffer.data();
                     }
 
-                    // Create WAV writer with decoder's format
-                    wav_writer = std::make_unique<WavWriter>(output_file, sample_rate, channels, 16,
-                                                             layout.mask);
-
-                    if (!wav_writer->isOpen()) {
-                        std::cerr << "Error: Could not create output file: " << output_file << "\n";
+                    if (!wav_writer->writeSamples(out, samples_per_channel)) {
+                        std::cerr << "Error: Failed to write samples to WAV file\n";
                         return 1;
                     }
                 }
+            }
 
-                // Error checking: result < 0 means error (informational codes are >= 0)
-                if (result < 0) {
-                    // Fallback: should not happen once the buffer is sized from
-                    // max_output_bytes(), but resize and retry if it ever does
-                    if (result == micro_vorbis::OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL) {
-                        size_t required_elements =
-                            decoder.get_required_output_bytes() / sizeof(int16_t);
-                        if (required_elements == 0) {
-                            std::cerr << "Error: decoder reported a zero-byte output requirement\n";
-                            return 1;
-                        }
-                        std::cout << "Resizing PCM buffer from " << pcm_buffer.size() << " to "
-                                  << required_elements << " samples\n";
-                        pcm_buffer.resize(required_elements);
-                        if (layout.mask != 0) {
-                            // Keep the reorder scratch in step with the PCM buffer,
-                            // or the reorder loop below would write past its end.
-                            reorder_buffer.resize(pcm_buffer.size());
-                        }
-                        continue;  // Retry decode with larger buffer
-                    }
+            // Stream fully decoded, and every sample written (nothing is pending)
+            if (result == micro_vorbis::OGG_VORBIS_DECODER_END_OF_STREAM) {
+                break;
+            }
 
-                    // Error occurred - provide detailed error information
-                    std::cerr << "Error at byte position " << total_bytes_consumed << " in file\n";
-                    std::cerr << "Decode call #" << decode_calls << ", consumed=" << consumed
-                              << ", bytes=" << bytes_written << "\n";
-                    std::cerr << "Error: Decoding failed with error code: "
-                              << static_cast<int>(result);
-                    print_error_description(result);
-                    std::cerr << "\n";
-                    return 1;
-                }
-
-                // Stream fully decoded - stop both loops
-                if (result == micro_vorbis::OGG_VORBIS_DECODER_END_OF_STREAM) {
-                    reached_eos = true;
-                    break;
-                }
-
-                // OGG_VORBIS_DECODER_SUCCESS yields audio; bytes_written is the total across
-                // all channels. WavWriter wants the per-channel sample count.
-                if (bytes_written > 0) {
-                    total_packets++;
-
-                    // Write decoded samples to WAV file
-                    if (wav_writer) {
-                        const uint32_t channels = decoder.get_pcm_format().num_channels();
-                        size_t samples_per_channel = bytes_written / sizeof(int16_t) / channels;
-
-                        const int16_t* out = pcm_buffer.data();
-                        if (layout.mask != 0) {
-                            // Reorder each interleaved frame from Vorbis channel
-                            // order into the canonical WAV order the mask declares.
-                            for (size_t frame = 0; frame < samples_per_channel; frame++) {
-                                const int16_t* src = pcm_buffer.data() + frame * channels;
-                                int16_t* dst = reorder_buffer.data() + frame * channels;
-                                for (uint32_t ch = 0; ch < channels; ch++) {
-                                    dst[ch] = src[layout.order[ch]];
-                                }
-                            }
-                            out = reorder_buffer.data();
-                        }
-
-                        if (!wav_writer->writeSamples(out, samples_per_channel)) {
-                            std::cerr << "Error: Failed to write samples to WAV file\n";
-                            return 1;
-                        }
-                    }
-                }
-
-                // If no bytes consumed AND no output, decoder needs more data - read next chunk
-                if (consumed == 0 && bytes_written == 0) {
-                    break;  // Exit inner loop, read more from file
-                }
-            }  // End of inner decode loop
-        }  // End of outer file read loop
+            // NEED_MORE_DATA means nothing is pending. With no input left, the file ended
+            // without an end-of-stream page: stop with what was decoded.
+            if (result == micro_vorbis::OGG_VORBIS_DECODER_NEED_MORE_DATA && input_ended) {
+                break;
+            }
+            // A call that neither consumed nor wrote anything with input left, and is not
+            // the end of the headers, made no progress and would repeat forever
+            if (consumed == 0 && bytes_written == 0 && in_len > 0 &&
+                result != micro_vorbis::OGG_VORBIS_DECODER_STREAM_INFO_READY) {
+                std::cerr << "Error: decoder made no progress at byte position "
+                          << total_bytes_consumed << "\n";
+                return 1;
+            }
+        }
 
         // Clean up
         if (wav_writer) {
