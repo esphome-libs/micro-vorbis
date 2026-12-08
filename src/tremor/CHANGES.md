@@ -114,9 +114,19 @@ the stack, overflow, or hang. The fork adds these checks (some port libvorbis
 commits `28965ede` and `a629068d`):
 
 - **No setup-path `alloca`**: the transient `lengthlist` (`entries` is a
-  24-bit field, up to 16 MB), the maptype-1 `q_val` scratch (`quantvals` can
-  reach `2^23`), and `_make_decode_table`'s `work` array (up to ~64 KB) are
-  heap-allocated with NULL checks and freed on every exit path.
+  24-bit field, up to 16 MB), the maptype-1 quantized values (`quantvals` can
+  reach `2^23`), and `_make_decode_table`'s `work` array (up to ~64 KB) live
+  in one heap scratch buffer, `vorbis_info::book_scratch`, laid out in that
+  order per book. `vorbis_book_unpack` takes the `vorbis_info` and grows the
+  buffer only when a book needs more, keeping the lengthlist when it moves;
+  `_make_decode_table` takes its `work` array from the caller. The buffer is
+  freed once the setup header's codebooks are unpacked, and
+  `book_scratch_hint` keeps its size across `vorbis_info_clear_retain`
+  (fork-only), so a later stream allocates it once at that size (falling
+  back to the size it needs if the hint can't be allocated).
+  `vorbis_info_init` keeps the hint too, so it now needs a zeroed or cleared
+  `vorbis_info`, and the header-error paths in `info.c` use the retaining
+  clear.
 - **Allocation failures fail cleanly**: `dec_table` (both the `nodeb==4` and
   packed paths), both long-lived `q_val` allocations, and `ci->book_param`
   are NULL-checked and fail through `vorbis_book_clear` / the header-error

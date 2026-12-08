@@ -240,10 +240,13 @@ static int _make_words(char *l,long n,ogg_uint32_t *r,long rn,long quantvals,
   return 0;
 }
 
+/* work is the caller's scratch for the unpacked tree, used_entries*2-2 words;
+   it is unused (and may be NULL) when dec_nodeb==4, which builds the tree in
+   place. */
 static int _make_decode_table(codebook *s,char *lengthlist,long quantvals,
-			      oggpack_buffer *opb,int maptype){
+			      oggpack_buffer *opb,int maptype,
+			      ogg_uint32_t *work){
   int i;
-  ogg_uint32_t *work;
 
   if(s->dec_nodeb==4){
     s->dec_table=_ogg_codebook_malloc((s->used_entries*2+1)*sizeof(*work));
@@ -256,20 +259,12 @@ static int _make_decode_table(codebook *s,char *lengthlist,long quantvals,
     return 0;
   }
 
-  /* ESP32 stack safety: use heap instead of alloca for large work arrays.
-     With dec_nodeb < 4, used_entries can be up to ~8K, so work can be ~64KB. */
-  work=(ogg_uint32_t *)_ogg_malloc((s->used_entries*2-2)*sizeof(*work));
-  if(!work)return 1;
-  if(_make_words(lengthlist,s->entries,work,s->used_entries*2-2,quantvals,s,opb,maptype)){
-    _ogg_free(work);
+  if(_make_words(lengthlist,s->entries,work,s->used_entries*2-2,quantvals,s,opb,maptype))
     return 1;
-  }
   s->dec_table=_ogg_codebook_malloc((s->used_entries*(s->dec_leafw+1)-2)*
 			   s->dec_nodeb);
-  if(!s->dec_table){
-    _ogg_free(work);
+  if(!s->dec_table)
     return 1;
-  }
 
   if(s->dec_leafw==1){
     switch(s->dec_nodeb){
@@ -353,7 +348,6 @@ static int _make_decode_table(codebook *s,char *lengthlist,long quantvals,
     }
   }
 
-  _ogg_free(work);
   return 0;
 }
 
@@ -407,6 +401,61 @@ static long _book_maptype1_quantvals(codebook *b){
   }
 }
 
+/* microVorbis: each book is built in vi->book_scratch, laid out as the
+   lengthlist, then (dec_type 1 of a maptype 1 book only) the quantized
+   values, then the decode-tree work array. The buffer is heap memory rather
+   than alloca: a crafted book can ask for megabytes (entries is a 24-bit
+   field), far past any embedded stack (stack-clash; upstream libvorbis
+   28965ede). Reusing one buffer across books replaces three allocations per
+   book. */
+#define BOOK_SCRATCH_ALIGN 8
+static long _book_scratch_round(long bytes){
+  return (bytes+BOOK_SCRATCH_ALIGN-1)&~(long)(BOOK_SCRATCH_ALIGN-1);
+}
+
+/* Grow vi's codebook scratch to at least `need` bytes, keeping its first `keep`
+   bytes. Grows straight to the size hint from earlier streams when that is
+   larger, falling back to `need` if the hint size can't be allocated. Returns
+   0, or -1 if the allocation fails. */
+static int _book_scratch_reserve(vorbis_info *vi,long keep,long need){
+  char *p=NULL;
+  long size=need;
+  if(vi->book_scratch_size>=need)return 0;
+  if(vi->book_scratch_hint>need){
+    size=vi->book_scratch_hint;
+    p=(char *)_ogg_malloc(size);
+  }
+  if(!p){
+    size=need;
+    p=(char *)_ogg_malloc(size);
+    if(!p)return -1;
+  }
+  if(keep>0)memcpy(p,vi->book_scratch,keep);
+  if(vi->book_scratch)_ogg_free(vi->book_scratch);
+  vi->book_scratch=p;
+  vi->book_scratch_size=size;
+  return 0;
+}
+
+/* Reserve room after the lengthlist for qv_bytes of quantized values and the
+   book's decode-tree work array (none when dec_nodeb==4), then point
+   *lengthlist, *qv and *work into the buffer, which may have moved. */
+static int _book_scratch_layout(vorbis_info *vi,codebook *s,long qv_bytes,
+				char **lengthlist,void **qv,ogg_uint32_t **work){
+  long lbytes=s->entries?s->entries:1;
+  long qv_off=_book_scratch_round(lbytes);
+  long work_off=_book_scratch_round(qv_off+qv_bytes);
+  long work_bytes=s->dec_nodeb==4?0:
+    (s->used_entries*2-2)*(long)sizeof(**work);
+  char *base;
+  if(_book_scratch_reserve(vi,lbytes,work_off+work_bytes))return -1;
+  base=(char *)vi->book_scratch;
+  *lengthlist=base;
+  if(qv)*qv=base+qv_off;
+  *work=work_bytes?(ogg_uint32_t *)(base+work_off):NULL;
+  return 0;
+}
+
 void vorbis_book_clear(codebook *b){
   if(b->q_val)_ogg_free(b->q_val);
   if(b->dec_table)_ogg_free(b->dec_table);
@@ -414,8 +463,10 @@ void vorbis_book_clear(codebook *b){
   memset(b,0,sizeof(*b));
 }
 
-int vorbis_book_unpack(oggpack_buffer *opb,codebook *s){
+int vorbis_book_unpack(oggpack_buffer *opb,codebook *s,vorbis_info *vi){
   char         *lengthlist=NULL;
+  void         *qv=NULL;
+  ogg_uint32_t *work=NULL;
   int           quantvals=0;
   long          i,j;
   int           maptype;
@@ -446,13 +497,13 @@ int vorbis_book_unpack(oggpack_buffer *opb,codebook *s){
     if((s->entries*(unused?1:5)+7)>>3>opb->storage-oggpack_bytes(opb))
       goto _eofout;
     /* unordered */
-    /* ESP32 stack safety: use heap for lengthlist (entries is a 24-bit field).
-       Request >=1 byte: entries==0 is a legal 24-bit book that the decode
-       table builder accommodates (nodeb==4 special case), but heap_caps_malloc(0)
-       returns NULL on ESP-IDF (glibc returns non-NULL), which would otherwise
-       reject the book. The read loop below is empty when entries==0. */
-    lengthlist=(char *)_ogg_malloc(s->entries?sizeof(*lengthlist)*s->entries:1);
-    if(!lengthlist)goto _eofout;
+    /* lengthlist goes in the codebook scratch. Reserve >=1 byte:
+       entries==0 is a legal 24-bit book that the decode table builder
+       accommodates (nodeb==4 special case), but heap_caps_malloc(0) returns
+       NULL on ESP-IDF (glibc returns non-NULL), which would otherwise reject
+       the book. The read loop below is empty when entries==0. */
+    if(_book_scratch_reserve(vi,0,s->entries?s->entries:1))goto _eofout;
+    lengthlist=(char *)vi->book_scratch;
 
     /* allocated but unused entries? */
     if(unused){
@@ -488,11 +539,10 @@ int vorbis_book_unpack(oggpack_buffer *opb,codebook *s){
       if(length==0)goto _eofout;
 
       s->used_entries=s->entries;
-      /* ESP32 stack safety: use heap for lengthlist. >=1 byte so a legal
-         entries==0 book is not rejected by heap_caps_malloc(0)==NULL on
-         ESP-IDF (see the unordered case above). */
-      lengthlist=(char *)_ogg_malloc(s->entries?sizeof(*lengthlist)*s->entries:1);
-      if(!lengthlist)goto _eofout;
+      /* lengthlist in the codebook scratch, >=1 byte (see the unordered
+         case above) */
+      if(_book_scratch_reserve(vi,0,s->entries?s->entries:1))goto _eofout;
+      lengthlist=(char *)vi->book_scratch;
 
       for(i=0;i<s->entries;){
 	long num=oggpack_read(opb,_ilog(s->entries-i));
@@ -538,7 +588,8 @@ int vorbis_book_unpack(oggpack_buffer *opb,codebook *s){
     s->dec_leafw=_determine_leaf_words(s->dec_nodeb,_ilog(s->entries)/8+1);
     s->dec_type=0;
 
-    if(_make_decode_table(s,lengthlist,quantvals,opb,maptype)) goto _errout;
+    if(_book_scratch_layout(vi,s,0,&lengthlist,NULL,&work))goto _eofout;
+    if(_make_decode_table(s,lengthlist,quantvals,opb,maptype,work)) goto _errout;
     break;
 
   case 1:
@@ -557,30 +608,28 @@ int vorbis_book_unpack(oggpack_buffer *opb,codebook *s){
       if(total1<=4 && total1<=total2){
 	/* use dec_type 1: vector of packed values */
 
-	/* need quantized values before; only used while building the table.
-	   Heap, not alloca: quantvals==entries when dim==1, so a crafted
-	   (e.g. ordered) book can demand a multi-megabyte buffer here from a
-	   tiny setup packet, far past any stack guard page (stack-clash;
-	   same issue as upstream libvorbis 28965ede). On error paths
-	   vorbis_book_clear frees it via s->q_val. */
-	ogg_uint16_t *qv=(ogg_uint16_t *)_ogg_malloc(sizeof(ogg_uint16_t)*quantvals);
-	if(!qv)goto _eofout;
-	s->q_val=qv;
-	for(i=0;i<quantvals;i++)
-	  qv[i]=oggpack_read(opb,s->q_bits);
-
-	if(oggpack_eop(opb))goto _eofout;
-
 	s->dec_type=1;
 	s->dec_nodeb=_determine_node_bytes(s->used_entries,
 					   (s->q_bits*s->dim+8)/8);
 	s->dec_leafw=_determine_leaf_words(s->dec_nodeb,
 					   (s->q_bits*s->dim+8)/8);
-	if(_make_decode_table(s,lengthlist,quantvals,opb,maptype))goto _errout;
+
+	/* need quantized values before; only used while building the table,
+	   so they go in the codebook scratch. quantvals==entries when dim==1,
+	   so a crafted book can ask for megabytes here (see the scratch notes
+	   above vorbis_book_clear). decpack reads them through s->q_val. */
+	if(_book_scratch_layout(vi,s,(long)sizeof(ogg_uint16_t)*quantvals,
+				&lengthlist,&qv,&work))goto _eofout;
+	s->q_val=qv;
+	for(i=0;i<quantvals;i++)
+	  ((ogg_uint16_t *)qv)[i]=oggpack_read(opb,s->q_bits);
+
+	if(oggpack_eop(opb))goto _eofout;
+
+	if(_make_decode_table(s,lengthlist,quantvals,opb,maptype,work))goto _errout;
 
 	/* dec_type 1 packs the values into the table itself; the scratch
-	   buffer is not needed at decode time */
-	_ogg_free(qv);
+	   values are not needed at decode time */
 	s->q_val=0;
 
       }else{
@@ -612,7 +661,8 @@ int vorbis_book_unpack(oggpack_buffer *opb,codebook *s){
 					   (_ilog(quantvals-1)*s->dim+8)/8);
 	s->dec_leafw=_determine_leaf_words(s->dec_nodeb,
 					   (_ilog(quantvals-1)*s->dim+8)/8);
-	if(_make_decode_table(s,lengthlist,quantvals,opb,maptype))goto _errout;
+	if(_book_scratch_layout(vi,s,0,&lengthlist,NULL,&work))goto _eofout;
+	if(_make_decode_table(s,lengthlist,quantvals,opb,maptype,work))goto _errout;
 
       }
     }
@@ -629,7 +679,8 @@ int vorbis_book_unpack(oggpack_buffer *opb,codebook *s){
       s->dec_type=1;
       s->dec_nodeb=_determine_node_bytes(s->used_entries,(s->q_bits*s->dim+8)/8);
       s->dec_leafw=_determine_leaf_words(s->dec_nodeb,(s->q_bits*s->dim+8)/8);
-      if(_make_decode_table(s,lengthlist,quantvals,opb,maptype))goto _errout;
+      if(_book_scratch_layout(vi,s,0,&lengthlist,NULL,&work))goto _eofout;
+      if(_make_decode_table(s,lengthlist,quantvals,opb,maptype,work))goto _errout;
 
     }else{
       /* use dec_type 3: scalar offset into packed value array */
@@ -637,7 +688,8 @@ int vorbis_book_unpack(oggpack_buffer *opb,codebook *s){
       s->dec_type=3;
       s->dec_nodeb=_determine_node_bytes(s->used_entries,_ilog(s->used_entries-1)/8+1);
       s->dec_leafw=_determine_leaf_words(s->dec_nodeb,_ilog(s->used_entries-1)/8+1);
-      if(_make_decode_table(s,lengthlist,quantvals,opb,maptype))goto _errout;
+      if(_book_scratch_layout(vi,s,0,&lengthlist,NULL,&work))goto _eofout;
+      if(_make_decode_table(s,lengthlist,quantvals,opb,maptype,work))goto _errout;
 
       /* get the vals & pack them */
       s->q_pack=(s->q_bits+7)/8*s->dim;
@@ -661,12 +713,13 @@ int vorbis_book_unpack(oggpack_buffer *opb,codebook *s){
 
   if(oggpack_eop(opb))goto _eofout;
 
-  if(lengthlist)_ogg_free(lengthlist);
   return 0;
  _errout:
  _eofout:
+  /* q_val may still point at the scratch values (dec_type 1); the scratch
+     is not the book's to free */
+  if(qv && s->q_val==qv)s->q_val=NULL;
   vorbis_book_clear(s);
-  if(lengthlist)_ogg_free(lengthlist);
   return -1;
 }
 

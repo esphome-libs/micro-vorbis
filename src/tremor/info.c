@@ -58,13 +58,19 @@ static void _v_readstring(oggpack_buffer *o,char *buf,int bytes){
 
 /* used by synthesis, which has a full, alloced vi */
 void vorbis_info_init(vorbis_info *vi){
+  long hint=vi->book_scratch_hint;
   memset(vi,0,sizeof(*vi));
+  vi->book_scratch_hint=hint;
   vi->codec_setup=(codec_setup_info *)_ogg_calloc(1,sizeof(codec_setup_info));
 }
 
-void vorbis_info_clear(vorbis_info *vi){
+/* Free everything the stream's headers allocated. Leaves vi to the caller to
+   reset. */
+static void _vorbis_info_free(vorbis_info *vi){
   codec_setup_info     *ci=(codec_setup_info *)vi->codec_setup;
   int i;
+
+  if(vi->book_scratch)_ogg_free(vi->book_scratch);
 
   if(ci){
 
@@ -111,8 +117,28 @@ void vorbis_info_clear(vorbis_info *vi){
 
     _ogg_free(ci);
   }
+}
 
+void vorbis_info_clear(vorbis_info *vi){
+  _vorbis_info_free(vi);
   memset(vi,0,sizeof(*vi));
+}
+
+void vorbis_info_clear_retain(vorbis_info *vi){
+  long hint=vi->book_scratch_hint;
+  _vorbis_info_free(vi);
+  memset(vi,0,sizeof(*vi));
+  vi->book_scratch_hint=hint;
+}
+
+/* Free the codebook scratch once the setup header's codebooks are unpacked,
+   remembering its size for the next stream. */
+static void _vorbis_book_scratch_release(vorbis_info *vi){
+  if(vi->book_scratch_size>vi->book_scratch_hint)
+    vi->book_scratch_hint=vi->book_scratch_size;
+  if(vi->book_scratch)_ogg_free(vi->book_scratch);
+  vi->book_scratch=NULL;
+  vi->book_scratch_size=0;
 }
 
 /* Header packing/unpacking ********************************************/
@@ -152,7 +178,7 @@ static int _vorbis_unpack_info(vorbis_info *vi,oggpack_buffer *opb){
 
   return(0);
  err_out:
-  vorbis_info_clear(vi);
+  vorbis_info_clear_retain(vi);
   return(OV_EBADHEADER);
 }
 
@@ -196,8 +222,9 @@ static int _vorbis_unpack_books(vorbis_info *vi,oggpack_buffer *opb){
   ci->book_param=(codebook *)_ogg_codebook_calloc(ci->books,sizeof(*ci->book_param));
   if(!ci->book_param)goto err_out;
   for(i=0;i<ci->books;i++){
-    if(vorbis_book_unpack(opb,ci->book_param+i))goto err_out;
+    if(vorbis_book_unpack(opb,ci->book_param+i,vi))goto err_out;
   }
+  _vorbis_book_scratch_release(vi);
 
   /* Each section below reads its count into a local, validates it against
      VI_SETUP_MAX (the old fixed-array size; the 6-bit read +1 can't exceed
@@ -300,7 +327,7 @@ static int _vorbis_unpack_books(vorbis_info *vi,oggpack_buffer *opb){
 
   return(0);
  err_out:
-  vorbis_info_clear(vi);
+  vorbis_info_clear_retain(vi);
   return(OV_EBADHEADER);
 }
 

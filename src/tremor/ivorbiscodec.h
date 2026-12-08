@@ -79,6 +79,16 @@ typedef struct vorbis_info{
   int comment_header_seen;
 
   void *codec_setup;
+
+  /* microVorbis: scratch buffer vorbis_book_unpack builds each codebook in
+     (its lengthlist, quantized values and decode-tree work array). It grows
+     when a book needs more and is freed once the setup header's codebooks
+     are unpacked. book_scratch_hint is the largest size it reached; it
+     survives vorbis_info_clear_retain, so the next stream allocates the
+     scratch once at that size instead of growing it book by book. */
+  void *book_scratch;
+  long  book_scratch_size;
+  long  book_scratch_hint;
 } vorbis_info;
 
 /* vorbis_dsp_state buffers the current vorbis audio
@@ -190,8 +200,13 @@ typedef struct vorbis_block{
 
 /* Vorbis PRIMITIVES: general ***************************************/
 
+/* microVorbis: vorbis_info_init takes a zeroed vorbis_info or one left by
+   vorbis_info_clear or vorbis_info_clear_retain. The _retain clear frees the
+   stream's setup but keeps what the next stream can reuse (the codebook
+   scratch size hint); the plain clear frees everything. */
 extern void     vorbis_info_init(vorbis_info *vi);
 extern void     vorbis_info_clear(vorbis_info *vi);
+extern void     vorbis_info_clear_retain(vorbis_info *vi);
 
 /* microVorbis: vorbis_block_init and vorbis_synthesis_init_ex take a zeroed
    struct or one left by the matching clear call. The _retain clears reset the
