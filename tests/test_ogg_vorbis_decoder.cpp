@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -41,6 +42,54 @@ using micro_vorbis::OggVorbisResult;
 using micro_vorbis::SpeakerRole;
 
 static std::string g_data_dir;
+
+// Counters for Tremor's own heap calls. tests/CMakeLists.txt builds micro_vorbis with
+// MICRO_VORBIS_TEST_ALLOC_HOOKS, which routes Tremor's _ogg_* allocator macros to the
+// functions below (src/tremor/custom_allocator.h). The demuxer and wrapper allocate
+// elsewhere and are not counted.
+static size_t g_tremor_allocs = 0;  // Successful allocations so far
+static long g_tremor_live = 0;      // Allocations not yet freed
+
+extern "C" {
+void* micro_vorbis_test_malloc(size_t size);
+void* micro_vorbis_test_calloc(size_t count, size_t size);
+void* micro_vorbis_test_realloc(void* ptr, size_t size);
+void micro_vorbis_test_free(void* ptr);
+
+void* micro_vorbis_test_malloc(size_t size) {
+    void* p = std::malloc(size);
+    if (p) {
+        g_tremor_allocs++;
+        g_tremor_live++;
+    }
+    return p;
+}
+
+void* micro_vorbis_test_calloc(size_t count, size_t size) {
+    void* p = std::calloc(count, size);
+    if (p) {
+        g_tremor_allocs++;
+        g_tremor_live++;
+    }
+    return p;
+}
+
+void* micro_vorbis_test_realloc(void* ptr, size_t size) {
+    void* p = std::realloc(ptr, size);
+    if (p && !ptr) {
+        g_tremor_allocs++;
+        g_tremor_live++;
+    }
+    return p;
+}
+
+void micro_vorbis_test_free(void* ptr) {
+    if (ptr) {
+        g_tremor_live--;
+    }
+    std::free(ptr);
+}
+}
 
 // Abort the current test on the first failed condition, reporting the line.
 #define CHECK(cond)                                                           \
@@ -402,6 +451,56 @@ static bool test_reset_arena_reuse() {
         DecodeOutput out = decode_file(sel, file);
         CHECK(outputs_equal(ref, out));
     }
+    return true;
+}
+
+// Tremor allocations made while decoding `file` from its first page
+static size_t count_tremor_allocs(OggVorbisDecoder& dec, const char* file, bool& ok) {
+    const size_t before = g_tremor_allocs;
+    DecodeOutput out = decode_file(dec, file);
+    ok = out.eos && !out.errored;
+    return g_tremor_allocs - before;
+}
+
+static bool test_reset_arena_allocations() {
+    // Tremor allocates the same way every time it decodes a given file, so the counts
+    // show whether reset() kept the block and DSP arenas: a stream that fits both kept
+    // arenas makes exactly two fewer Tremor allocations than on a fresh decoder, and a
+    // stream that outgrows both makes the same number. The files are in order of
+    // increasing block and DSP arena size.
+    const char* const files[] = {"mono_44100.ogg", "stereo_44100.ogg", "surround51_48000.ogg",
+                                 "surround71_48000.ogg"};
+    const size_t n = sizeof(files) / sizeof(files[0]);
+    bool ok = false;
+
+    size_t fresh[n];
+    for (size_t i = 0; i < n; i++) {
+        OggVorbisDecoder dec;
+        fresh[i] = count_tremor_allocs(dec, files[i], ok);
+        CHECK(ok);
+    }
+
+    const long live_before = g_tremor_live;
+    {
+        OggVorbisDecoder dec;
+        // Growing: each stream outgrows both arenas, so reset() kept nothing it can use
+        for (size_t i = 0; i < n; i++) {
+            dec.reset();
+            CHECK_EQ(count_tremor_allocs(dec, files[i], ok), fresh[i]);
+            CHECK(ok);
+        }
+        // Same size or shrinking: every stream fits the 7.1 arenas, so neither is allocated
+        for (size_t i = n; i-- > 0;) {
+            dec.reset();
+            CHECK_EQ(count_tremor_allocs(dec, files[i], ok), fresh[i] - 2);
+            CHECK(ok);
+        }
+        // After reset() only the two kept arenas remain
+        dec.reset();
+        CHECK_EQ(g_tremor_live, live_before + 2);
+    }
+    // Destroying the decoder frees everything Tremor allocated, the kept arenas included
+    CHECK_EQ(g_tremor_live, live_before);
     return true;
 }
 
@@ -1355,6 +1454,7 @@ static const TestCase TESTS[] = {
     {"end_of_stream_sticky", test_end_of_stream_sticky},
     {"reset_reuse", test_reset_reuse},
     {"reset_arena_reuse", test_reset_arena_reuse},
+    {"reset_arena_allocations", test_reset_arena_allocations},
     {"downmix_mono_from_stereo", test_downmix_mono_from_stereo},
     {"upmix_stereo_from_mono", test_upmix_stereo_from_mono},
     {"downmix_stereo_from_multichannel", test_downmix_stereo_from_multichannel},

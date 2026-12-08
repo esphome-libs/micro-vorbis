@@ -33,6 +33,10 @@ endif()
 # Add microVorbis as a subdirectory (builds as a standard host library)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/.. micro-vorbis-build)
 
+# Route Tremor's allocations through counters the test binary defines (see
+# src/tremor/custom_allocator.h), so tests can check how often Tremor allocates.
+target_compile_definitions(micro_vorbis PRIVATE MICRO_VORBIS_TEST_ALLOC_HOOKS)
+
 add_executable(test_ogg_vorbis_decoder test_ogg_vorbis_decoder.cpp)
 target_link_libraries(test_ogg_vorbis_decoder PRIVATE micro_vorbis)
 target_compile_options(test_ogg_vorbis_decoder PRIVATE
@@ -82,6 +86,7 @@ set(DECODER_TESTS
     end_of_stream_sticky
     reset_reuse
     reset_arena_reuse
+    reset_arena_allocations
     downmix_mono_from_stereo
     upmix_stereo_from_mono
     downmix_stereo_from_multichannel
