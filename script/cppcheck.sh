@@ -22,7 +22,9 @@ cd "$ROOT_DIR"
 
 # Suppressions:
 #   src/tremor, lib/micro-ogg-demuxer -- third-party fork and submodule, not
-#       linted here (matches the -w build convention and clang-tidy exclusions)
+#       linted here (matches the -w build convention and clang-tidy exclusions).
+#       src/tremor is also skipped with -i, so its sources are not analyzed at
+#       all; its headers are still read where first-party code includes them.
 #   useStlAlgorithm -- raw loops are often clearer; stylistic nag
 #   functionStatic on the public header -- PcmFormat accessors are instance
 #       methods by API design, matching num_channels()/sample_rate()
@@ -45,9 +47,9 @@ cppcheck \
     --suppress='functionStatic:include/micro_vorbis/*' \
     -i tests/build \
     -i tests/fuzz/build \
-    -i tests/qemu/.pio \
+    -i src/tremor \
     -i host_examples/vorbis_to_wav/build \
-    -i examples/decode_benchmark/.pio \
+    -i examples/decode_benchmark/build \
     -I include \
     -I src \
     -I src/tremor \

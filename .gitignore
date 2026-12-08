@@ -63,6 +63,8 @@ test_output/
 
 # Checked-in unit-test fixtures (exception to *.ogg above)
 !tests/data/*.ogg
+# The benchmark clip, embedded in the ESP32 app
+!examples/decode_benchmark/main/clip.ogg
 
 # Debug symbols
 *.dSYM/

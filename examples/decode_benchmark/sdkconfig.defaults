@@ -8,9 +8,6 @@ CONFIG_ESP_TASK_WDT_INIT=n
 # Adequate stack for Vorbis
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=10000
 
-# Maximum CPU frequency
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
-
 # Performance optimization
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 

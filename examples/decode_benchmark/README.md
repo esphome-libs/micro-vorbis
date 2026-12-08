@@ -1,61 +1,61 @@
 # ESP32 microVorbis Decode Benchmark
 
-Benchmarks Vorbis decoding performance by decoding a 30-second Ogg Vorbis clip in a loop, reporting per-frame timing statistics (min/max/avg/stddev). Demonstrates concurrent decoding with independent decoder instances across up to 4 tasks pinned to alternating cores.
+Benchmarks Vorbis decoding performance by decoding a 30-second Ogg Vorbis clip in a loop, reporting per-frame timing statistics (min/max/avg/stddev). Demonstrates concurrent decoding with independent decoder instances across up to 4 tasks (1 on the ESP32) pinned to alternating cores.
 
 ## Features
 
 - Embedded 30-second test audio clip (public domain):
   - **MUSIC**: Stereo orchestral music, ~128kbit/s (~453KB)
 - Per-frame timing with statistical analysis
-- Concurrent decoding demonstration with 1, 2, 3, and 4 independent decode tasks
+- Concurrent decoding demonstration with 1, 2, 3, and 4 independent decode tasks (1 on the ESP32)
 - Tasks pinned to alternating cores (task 0 on core 0, task 1 on core 1, etc.)
-- Pre-configured for maximum performance (240MHz, 360MHz on the P4, PSRAM, integer-only decoding)
+- Pre-configured for maximum performance (240MHz, 400MHz on the P4, PSRAM, integer-only decoding)
 
 ## Building and Flashing
 
 ### Prerequisites
 
-- **PlatformIO** (recommended) OR ESP-IDF v5.0 or later
+- ESP-IDF (CI builds with v5.5)
 - ESP32, ESP32-S3, or ESP32-P4 development board with PSRAM
 
-### Option 1: PlatformIO (Recommended)
+### Build and Flash
 
-PlatformIO provides a simplified build process with automatic dependency management.
-
-```bash
-cd examples/decode_benchmark
-
-# Build the project (-e esp32 for a plain ESP32, -e esp32p4 for the P4 eval board)
-pio run -e esp32s3
-
-# Upload and monitor
-pio run -e esp32s3 -t upload -t monitor
-```
-
-The PlatformIO configuration uses the parent microVorbis repository as a component, so no additional setup is required.
-
-### Option 2: Native ESP-IDF
+The project takes the library from this repository through `EXTRA_COMPONENT_DIRS` in `CMakeLists.txt`. ESP-IDF names a component after its directory, so the repository checkout must be named micro-vorbis, the default git clone name. From this directory, with one build directory per target:
 
 ```bash
-cd examples/decode_benchmark
-idf.py set-target esp32s3   # or esp32, esp32p4
-idf.py build
-idf.py flash monitor
+# ESP32, ESP32-S3 or ESP32-P4
+idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig set-target esp32s3 build
+idf.py -B build/esp32s3 -p /dev/ttyUSB0 flash monitor
+
+# ESP32-P4 before chip revision 3.0 (v0.x/v1.x, such as the early eval boards)
+idf.py -B build/esp32p4_rev1 -DSDKCONFIG=build/esp32p4_rev1/sdkconfig \
+    -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32p4_rev1" set-target esp32p4 build
 ```
+
+ESP-IDF adds the target's `sdkconfig.defaults.<target>` on its own. Each build keeps its `sdkconfig` in its build directory, so targets build side by side; after the first build, `-B` alone finds the right one.
+
+ESP-IDF builds ESP32-P4 images for chip revision 3.1 or later by default, at 400 MHz, and supports older revisions only in separate images: the default build refuses to flash on an older chip ("requires chip revision in range [v3.1 - v3.99]"), and a `_rev1` build refuses to boot on a 3.x one. `esptool.py --port <port> chip_id`, run from the ESP-IDF environment, reports the revision. The `_rev1` build layers `sdkconfig.defaults.esp32p4_rev1` (revisions 0.0-1.99, 360 MHz) on the usual files; ESP-IDF still adds `sdkconfig.defaults.esp32p4` on its own.
 
 ### Configuration Options
 
-#### PlatformIO
+The default configuration is optimized for maximum performance. To customize, edit `sdkconfig.defaults` (all targets) or `sdkconfig.defaults.<target>`, then delete that target's `build/<target>/sdkconfig` so the next build picks up the change.
 
-The default configuration is optimized for maximum performance. To customize:
-
-1. Edit `sdkconfig.defaults` to change Vorbis-specific settings
-2. Use `pio run -t menuconfig` for full ESP-IDF configuration
-
-#### Native ESP-IDF
+The benchmark runs up to 4 concurrent tasks, or 1 on the ESP32. To set a different cap, pass `DECODE_BENCH_MAX_CONCURRENT_TASKS` when configuring:
 
 ```bash
-idf.py menuconfig
+idf.py -B build/esp32s3 -DSDKCONFIG=build/esp32s3/sdkconfig -DDECODE_BENCH_MAX_CONCURRENT_TASKS=2 set-target esp32s3 build
+```
+
+The value stays in that build directory's CMake cache, so later builds there keep it. To return to the default, clear it (or delete the build directory):
+
+```bash
+idf.py -B build/esp32s3 -DDECODE_BENCH_MAX_CONCURRENT_TASKS= reconfigure
+```
+
+For the full ESP-IDF configuration:
+
+```bash
+idf.py -B build/esp32s3 menuconfig
 ```
 
 Navigate to **Component config, microVorbis Decoder** to adjust:
@@ -64,39 +64,39 @@ Navigate to **Component config, microVorbis Decoder** to adjust:
 
 ## Expected Output
 
-Each iteration tests 1, 2, 3, and 4 concurrent tasks. The sample run below is on an ESP32-S3 (240 MHz, octal PSRAM, decoder state in PSRAM). Per-target numbers are in the [Performance Scaling](#performance-scaling) tables.
+Each iteration tests 1, 2, 3, and 4 concurrent tasks (only 1 on the ESP32). The sample run below is on an ESP32-S3 (240 MHz, octal PSRAM, decoder state in PSRAM). Per-target numbers are in the [Performance Scaling](#performance-scaling) tables.
 
 ```text
-I (1021) DECODE_BENCH: --- VORBIS (Vorbis) - 1 concurrent task ---
-I (1021) DECODE_BENCH: Task 0 starting VORBIS decode...
-I (4191) DECODE_BENCH: Task 0 finished (3164 ms)
-I (4191) DECODE_BENCH: Task 0: Frame (us): min=285 max=2674 avg=2221.8 sd=175.9 (n=1415)
-I (4191) DECODE_BENCH: Task 0: Total: 3164 ms (setup: 13 ms, decode: 3150 ms), 30.0s audio, RTF: 0.105 (9.5x), decode RTF: 0.105 (9.5x), core 0
-I (4211) DECODE_BENCH: Task 0: Decoder footprint: 76056 bytes (internal: 20296, PSRAM: 55760) (arena + PCM buffer)
+I (1018) DECODE_BENCH: --- VORBIS (Vorbis) - 1 concurrent task ---
+I (1018) DECODE_BENCH: Task 0 starting VORBIS decode...
+I (4018) DECODE_BENCH: Task 0 finished (2995 ms)
+I (4018) DECODE_BENCH: Task 0: Frame (us): min=274 max=2355 avg=2102.6 sd=165.6 (n=1415)
+I (4018) DECODE_BENCH: Task 0: Total: 2995 ms (setup: 13 ms, decode: 2981 ms), 30.0s audio, RTF: 0.100 (10.0x), decode RTF: 0.099 (10.1x), core 0
+I (4038) DECODE_BENCH: Task 0: Decoder footprint: 37180 bytes (internal: 20344, PSRAM: 16836) (arena + PCM buffer)
 
-I (4221) DECODE_BENCH: --- VORBIS (Vorbis) - 2 concurrent tasks ---
-I (4231) DECODE_BENCH: Task 0 starting VORBIS decode...
-I (4231) DECODE_BENCH: Task 1 starting VORBIS decode...
-I (9631) DECODE_BENCH: Task 0 finished (5401 ms)
-I (9631) DECODE_BENCH: Task 1 finished (5398 ms)
-I (9631) DECODE_BENCH: Task 0: Frame (us): min=321 max=4127 avg=3801.6 sd=307.3 (n=1415)
-I (9641) DECODE_BENCH: Task 0: Total: 5401 ms (setup: 14 ms, decode: 5386 ms), 30.0s audio, RTF: 0.180 (5.6x), decode RTF: 0.180 (5.6x), core 0
-I (9651) DECODE_BENCH: Task 1: Frame (us): min=291 max=4111 avg=3800.1 sd=311.2 (n=1415)
-I (9661) DECODE_BENCH: Task 1: Total: 5398 ms (setup: 15 ms, decode: 5383 ms), 30.0s audio, RTF: 0.180 (5.6x), decode RTF: 0.179 (5.6x), core 1
+I (4048) DECODE_BENCH: --- VORBIS (Vorbis) - 2 concurrent tasks ---
+I (4058) DECODE_BENCH: Task 0 starting VORBIS decode...
+I (4058) DECODE_BENCH: Task 1 starting VORBIS decode...
+I (7448) DECODE_BENCH: Task 0 finished (3384 ms)
+I (7448) DECODE_BENCH: Task 1 finished (3381 ms)
+I (7448) DECODE_BENCH: Task 0: Frame (us): min=302 max=2814 avg=2376.4 sd=192.2 (n=1415)
+I (7448) DECODE_BENCH: Task 0: Total: 3384 ms (setup: 14 ms, decode: 3369 ms), 30.0s audio, RTF: 0.113 (8.9x), decode RTF: 0.112 (8.9x), core 0
+I (7458) DECODE_BENCH: Task 1: Frame (us): min=283 max=2710 avg=2375.0 sd=194.1 (n=1415)
+I (7468) DECODE_BENCH: Task 1: Total: 3381 ms (setup: 14 ms, decode: 3366 ms), 30.0s audio, RTF: 0.113 (8.9x), decode RTF: 0.112 (8.9x), core 1
 
 ...
 
-I (30621) DECODE_BENCH: --- Summary ---
-I (30621) DECODE_BENCH: VORBIS (Vorbis):
-I (30621) DECODE_BENCH:   1 task:     3169 ms
-I (30631) DECODE_BENCH:   2 tasks:    5409 ms
-I (30631) DECODE_BENCH:   3 tasks:    9522 ms
-I (30641) DECODE_BENCH:   4 tasks:   11269 ms
-I (30641) DECODE_BENCH: All decodes successful: YES
-I (30641) DECODE_BENCH: Free heap: 17106796 bytes
-I (30651) DECODE_BENCH: Min free heap ever:     16670084 bytes
-I (30651) DECODE_BENCH: Min free internal ever: 118508 bytes
-I (30661) DECODE_BENCH: Min free PSRAM ever:    16551576 bytes
+I (21838) DECODE_BENCH: --- Summary ---
+I (21848) DECODE_BENCH: VORBIS (Vorbis):
+I (21848) DECODE_BENCH:   1 task:     3000 ms
+I (21848) DECODE_BENCH:   2 tasks:    3391 ms
+I (21858) DECODE_BENCH:   3 tasks:    6666 ms
+I (21858) DECODE_BENCH:   4 tasks:    7541 ms
+I (21868) DECODE_BENCH: All decodes successful: YES
+I (21868) DECODE_BENCH: Free heap: 17105992 bytes
+I (21868) DECODE_BENCH: Min free heap ever:     16824892 bytes
+I (21878) DECODE_BENCH: Min free internal ever: 117692 bytes
+I (21888) DECODE_BENCH: Min free PSRAM ever:    16707200 bytes
 ```
 
 ### Output Fields
@@ -117,27 +117,29 @@ The benchmark shows how performance scales with concurrent tasks on the dual-cor
 
 | Tasks | Wall-clock | Per-task RTF | Notes |
 | ----- | ---------- | ------------ | ----- |
-| 1 | 3.2s | 0.11 (9.5x) | Single task on one core |
-| 2 | 5.4s | 0.18 (5.6x) | One task per core |
-| 3 | 9.5s | 0.32 (3.2x) | Core 0 has 2 tasks, core 1 has 1 |
-| 4 | 11.3s | 0.37 (2.7x) | Two tasks per core |
+| 1 | 3.0s | 0.100 (10.0x) | Single task on one core |
+| 2 | 3.4s | 0.113 (8.9x) | One task per core |
+| 3 | 6.7s | 0.222 (4.5x) | Core 0 has 2 tasks, core 1 has 1 |
+| 4 | 7.5s | 0.251 (4.0x) | Two tasks per core |
 
-Each stream decodes on a single thread. A second stream on the other core raises combined throughput to about 11x real-time, but the two cores share one PSRAM bus, so each task slows down under contention.
+Each stream decodes on a single thread. A second stream on the other core raises combined throughput to about 18x real-time, but the two cores share one PSRAM bus, so each task slows down under contention.
 
-The dual-core ESP32-P4 (hex PSRAM, 360 MHz) decodes the same clip about 1.7x faster per stream and scales nearly linearly to two tasks (one per core) before bus contention shows up at three and four:
-
-| Tasks | Wall-clock | Per-task RTF | Notes |
-| ----- | ---------- | ------------ | ----- |
-| 1 | 1.9s | 0.062 (16.2x) | Single task on one core |
-| 2 | 2.0s | 0.065 (15.4x) | One task per core, ~30x combined |
-| 3 | 4.6s | 0.153 (6.6x) | Core 0 has 2 tasks, core 1 has 1 |
-| 4 | 10.1s | 0.337 (3.0x) | Two tasks per core |
-
-The plain single-core ESP32 (quad PSRAM WROVER, 240 MHz) caps the benchmark at one task via the `-DDECODE_BENCH_MAX_CONCURRENT_TASKS=1` flag in `platformio.ini`, and its `sdkconfig.defaults.esp32` places decoder state and demuxer buffers in internal RAM because PSRAM is much slower on the original ESP32:
+The dual-core ESP32-P4 (rev < 3.0, hex PSRAM, 360 MHz) decodes the same clip about 1.6x faster per stream and scales nearly linearly to two tasks (one per core). Three and four tasks share the two cores, so each takes about twice as long, with little added bus contention:
 
 | Tasks | Wall-clock | Per-task RTF | Notes |
 | ----- | ---------- | ------------ | ----- |
-| 1 | 6.3s | 0.21 (4.8x) | Single task, working buffers in internal RAM |
+| 1 | 1.8s | 0.061 (16.5x) | Single task on one core |
+| 2 | 1.9s | 0.062 (16.2x) | One task per core, ~32x combined |
+| 3 | 3.7s | 0.123 (8.2x) | Core 0 has 2 tasks, core 1 has 1 |
+| 4 | 3.7s | 0.124 (8.1x) | Two tasks per core |
+
+The benchmark stops at one task on the plain ESP32 (quad PSRAM WROVER, 240 MHz; `DECODE_BENCH_MAX_CONCURRENT_TASKS` defaults to 1 when `CONFIG_IDF_TARGET_ESP32` is set), and its `sdkconfig.defaults.esp32` places decoder state and demuxer buffers in internal RAM because PSRAM is much slower on the original ESP32:
+
+| Tasks | Wall-clock | Per-task RTF | Notes |
+| ----- | ---------- | ------------ | ----- |
+| 1 | 4.4s | 0.147 (6.8x) | Single task, working buffers in internal RAM |
+
+`sdkconfig.defaults.esp32` runs flash at 80 MHz in DIO mode, which ESP-IDF requires before it allows 80 MHz PSRAM (at 40 MHz flash, `CONFIG_SPIRAM_SPEED_80M` silently falls back to 40 MHz). Before using these clocks in an application, note that some ESP32-WROVER-B and -E batches run flash at 80 MHz but PSRAM only at 40 MHz, and fail at boot with "PSRAM chip not found or not supported". Set `CONFIG_SPIRAM_SPEED_40M=y` on those boards.
 
 ## Concurrent Decoding
 
@@ -152,8 +154,8 @@ All tasks decode simultaneously with correct results, confirming that separate i
 
 **Memory usage with concurrent tasks:**
 
-- Each task needs its own decoder footprint (~76KB for this clip; varies by file)
-- With 4 concurrent tasks: roughly 304KB total
+- Each task needs its own decoder footprint (~37KB for this clip; varies by file)
+- With 4 concurrent tasks: roughly 149KB total
 - Plus 32KB FreeRTOS stack per task
 
 ## Configuration
@@ -177,13 +179,10 @@ The included test audio uses public domain recordings. To regenerate or use diff
 curl -L -o source.flac "https://archive.org/download/MusopenCollectionAsFlac/..."
 
 # Extract 30 seconds and encode to Vorbis
-ffmpeg -i source.flac -ss 60 -t 30 -c:a libvorbis -q:a 5 main/test_audio.ogg
-
-# Convert to C header
-python3 convert_ogg.py main/test_audio.ogg main/test_audio.h \
-    --name test_vorbis_music_data \
-    --description "Audio description here"
+ffmpeg -i source.flac -ss 60 -t 30 -c:a libvorbis -q:a 5 main/clip.ogg
 ```
+
+`main/CMakeLists.txt` links `main/clip.ogg` into flash with `EMBED_FILES`, so the next build picks up the new clip with no conversion step.
 
 Keep clips ~30 seconds to fit in flash.
 
@@ -193,14 +192,14 @@ Keep clips ~30 seconds to fit in flash.
 
 | Type | Size | Notes |
 | ---- | ---- | ----- |
-| Flash | ~754KB | ~300KB code + 453KB music |
+| Flash | ~745KB | ~290KB code + 453KB music |
 | Task stack | 32KB each | Per FreeRTOS task |
-| Decoder footprint | 76,056 bytes per stream (20,296 internal + 55,760 PSRAM) | Measured for this clip (48kHz stereo, ~128kbit/s). Covers Tremor decoder state, codebook tables, Ogg demuxer buffers, and the output PCM buffer. The benchmark logs this per single-task run as "Decoder footprint" |
+| Decoder footprint | 37,180 bytes per stream (20,344 internal + 16,836 PSRAM) | Measured for this clip (48kHz stereo, ~128kbit/s). Covers Tremor decoder state, codebook tables, Ogg demuxer buffers, and the output PCM buffer. The benchmark logs this per single-task run as "Decoder footprint" |
 | Static RAM | ~14.5KB | Global variables |
 
 These bytes are specific to this clip. A different file can need more or less: the figure scales with sample rate, channel count, and the codebooks the encoder used.
 
-With 4 concurrent decode tasks the decoder footprint is roughly 4x the single-stream number, about 304KB total (~79KB internal, ~218KB PSRAM), plus a 32KB stack per task. In this run free internal RAM bottomed out at 118,508 bytes. Decoder allocations land in PSRAM by default through the component's `heap_caps` allocators.
+With 4 concurrent decode tasks the decoder footprint is roughly 4x the single-stream number, about 149KB total (~81KB internal, ~67KB PSRAM), plus a 32KB stack per task. In this run free internal RAM bottomed out at 117,692 bytes. Decoder allocations land in PSRAM by default through the component's `heap_caps` allocators.
 
 ## Troubleshooting
 
