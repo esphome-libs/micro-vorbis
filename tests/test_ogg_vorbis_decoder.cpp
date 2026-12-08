@@ -853,9 +853,9 @@ struct DecoderConfig {
 
 static std::unique_ptr<OggVorbisDecoder> make_decoder(const DecoderConfig& cfg) {
     if (cfg.count > 0) {
-        return std::unique_ptr<OggVorbisDecoder>(new OggVorbisDecoder(cfg.roles, cfg.count));
+        return std::make_unique<OggVorbisDecoder>(cfg.roles, cfg.count);
     }
-    return std::unique_ptr<OggVorbisDecoder>(new OggVorbisDecoder(cfg.channels));
+    return std::make_unique<OggVorbisDecoder>(cfg.channels);
 }
 
 // How big an output buffer each call of a partial-output decode is offered
@@ -892,7 +892,7 @@ static bool decode_partial(OggVorbisDecoder& dec, const std::vector<uint8_t>& da
     size_t window = chunk;
     uint32_t rng = 12345;
 
-    const size_t max_calls = 64 * (data.size() + 1024) + 4 * 1024 * 1024;
+    const size_t max_calls = 64 * (data.size() + 1024) + size_t{4} * 1024 * 1024;
     for (size_t call = 0; call < max_calls; call++) {
         const size_t pending_before = dec.get_pending_bytes();
 
@@ -900,7 +900,7 @@ static bool decode_partial(OggVorbisDecoder& dec, const std::vector<uint8_t>& da
         // (and, if the plan asks, whenever output is pending)
         const uint8_t* in = nullptr;
         size_t in_len = 0;
-        if (off < data.size() && !(plan.null_when_pending && pending_before > 0)) {
+        if (off < data.size() && (!plan.null_when_pending || pending_before == 0)) {
             in = data.data() + off;
             in_len = std::min(window, data.size() - off);
         }
@@ -962,11 +962,13 @@ static bool decode_partial(OggVorbisDecoder& dec, const std::vector<uint8_t>& da
             CHECK_EQ(written + pending_after, dec.get_required_output_bytes());
         }
         if (written > 0) {
-            CHECK(written == room || pending_after == 0);  // fills the buffer or ends the packet
+            const bool filled_or_finished = (written == room) || (pending_after == 0);
+            CHECK(filled_or_finished);  // fills the buffer or ends the packet
             CHECK(written <= dec.get_required_output_bytes());
             out.success_events++;
             const int16_t* pcm = reinterpret_cast<const int16_t*>(buf.data());
-            out.pcm.insert(out.pcm.end(), pcm, pcm + written / sizeof(int16_t));
+            const size_t samples = written / sizeof(int16_t);
+            out.pcm.insert(out.pcm.end(), pcm, pcm + samples);
         }
         if (result == micro_vorbis::OGG_VORBIS_DECODER_NEED_MORE_DATA ||
             result == micro_vorbis::OGG_VORBIS_DECODER_END_OF_STREAM) {
@@ -979,7 +981,7 @@ static bool decode_partial(OggVorbisDecoder& dec, const std::vector<uint8_t>& da
             const auto& info = dec.get_pcm_format();
             out.sample_rate = info.sample_rate();
             out.channels = info.num_channels();
-            frame_bytes = info.num_channels() * info.bytes_per_sample();
+            frame_bytes = static_cast<size_t>(info.num_channels()) * info.bytes_per_sample();
             max_bytes = info.max_output_bytes();
             continue;
         }
@@ -1020,9 +1022,11 @@ static bool check_partial_matches(const char* file, const DecoderConfig& cfg, si
                     plan.vary ? 1 : 0, out.errored ? 1 : 0, ref.pcm.size(), out.pcm.size());
         return false;
     }
-    // A buffer smaller than every packet splits each packet across calls
-    CHECK(plan.frames >= 64 || plan.below_max || plan.vary ||
-          out.success_events > ref.success_events);
+    // A buffer smaller than every packet (under 64 frames, the smallest packet's output)
+    // splits each packet across calls
+    if (plan.frames < 64 && !plan.below_max && !plan.vary) {
+        CHECK(out.success_events > ref.success_events);
+    }
     return true;
 }
 
