@@ -51,7 +51,9 @@ target_compile_options(test_ogg_vorbis_decoder PRIVATE
 # Test fixtures are checked in; regenerate with generate_test_data.sh if the
 # fixture set needs to change (requires ffmpeg + oggenc). Exception:
 # modes3_badmode.ogg is hand-crafted (no encoder emits a non-power-of-two
-# mode count); regenerate it with craft_modes3_badmode.py.
+# mode count); regenerate it with craft_modes3_badmode.py. start_trim_44100.ogg is
+# stereo_44100.ogg with a lowered first audio granule; regenerate it with
+# craft_start_trim.py after stereo_44100.ogg changes.
 set(TEST_DATA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/data)
 foreach(fixture
     mono_44100.ogg
@@ -63,7 +65,9 @@ foreach(fixture
     surround51_48000.ogg
     surround61_48000.ogg
     surround71_48000.ogg
-    modes3_badmode.ogg)
+    modes3_badmode.ogg
+    start_trim_44100.ogg
+    transients_44100.ogg)
     if(NOT EXISTS ${TEST_DATA_DIR}/${fixture})
         message(FATAL_ERROR "Test fixture missing: ${fixture}; run generate_test_data.sh first")
     endif()
@@ -88,6 +92,12 @@ set(DECODER_TESTS
     crc_validation
     corrupt_audio_packet_survives
     out_of_range_mode_rejected
+    partial_output_native
+    partial_output_varying_buffer
+    partial_output_downmix_selection
+    partial_output_trimmed_streams
+    partial_output_reset_pending
+    partial_output_buffer_under_one_frame
 )
 
 foreach(test_name IN LISTS DECODER_TESTS)
