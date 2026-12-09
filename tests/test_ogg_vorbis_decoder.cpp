@@ -52,15 +52,21 @@ static long g_tremor_live = 0;  // Allocations not yet freed
 // Allocations made since count_tremor_allocs() started its window and not yet freed
 static std::unordered_set<void*> g_tremor_window;
 static size_t g_tremor_window_freed = 0;  // Window allocations freed inside the window
-// When nonzero, the allocation this many calls from now fails (1 = the next one), and
-// so does every one after it until g_tremor_failing is cleared
+// When nonzero, the allocation this many calls from now fails (1 = the next one). With
+// g_tremor_fail_one_only clear, so does every one after it until g_tremor_failing is
+// cleared (memory ran out); with it set, only that one fails (one request too large
+// for a fragmented heap).
 static long g_tremor_fail_in = 0;
+static bool g_tremor_fail_one_only = false;
 static bool g_tremor_failing = false;
 
 static bool tremor_alloc_fails() {
     if (g_tremor_fail_in > 0) {
         g_tremor_fail_in--;
         if (g_tremor_fail_in == 0) {
+            if (g_tremor_fail_one_only) {
+                return true;
+            }
             g_tremor_failing = true;
         }
     }
@@ -658,12 +664,14 @@ static bool test_reset_after_failure_releases() {
 }
 
 static bool test_allocation_failure_sweep() {
-    // Fail every Tremor allocation from the k-th on, for every k a stream reaches. The
-    // decode must either fail cleanly or, where a kept buffer or a fallback absorbed
-    // the failure, decode bit-exact. After a failure reset() must free everything, and
-    // the decoder must then decode bit-exact again. Covered on a fresh decoder (nothing
-    // kept) and on one warmed by stereo_8000.ogg, whose kept arenas the stream outgrows
-    // and whose DSP arena is too small to lend as codebook scratch.
+    // For every k a stream reaches, fail Tremor's k-th allocation, either alone (one
+    // request too large for a fragmented heap) or with every one after it (memory ran
+    // out). The decode must either fail cleanly or, where a kept buffer or a fallback
+    // absorbed the failure, decode bit-exact. After a failure reset() must free
+    // everything, and the decoder must then decode bit-exact again. Covered on a fresh
+    // decoder (nothing kept) and on one warmed by stereo_8000.ogg, whose kept arenas the
+    // stream outgrows, whose DSP arena is too small to lend as codebook scratch, and
+    // whose setup heaps overflowed, so the stream first allocates their merged chunks.
     const char* const file = "stereo_44100.ogg";
     const DecodeOutput ref = reference_decode(file);
     CHECK(!ref.errored);
@@ -677,29 +685,42 @@ static bool test_allocation_failure_sweep() {
     }
 
     const long live_before = g_tremor_live;
-    for (int warm = 0; warm < 2; warm++) {
-        for (size_t k = 1; k <= total; k++) {
-            OggVorbisDecoder dec;
-            if (warm) {
-                CHECK(!decode_file(dec, "stereo_8000.ogg").errored);
-                dec.reset();
-            }
-            g_tremor_fail_in = static_cast<long>(k);
-            const DecodeOutput out = decode_file(dec, file);
-            g_tremor_fail_in = 0;
-            g_tremor_failing = false;
-            if (out.errored) {
-                dec.reset();
-                if (g_tremor_live != live_before) {
-                    std::printf("    warm %d, failing from allocation %zu: %ld allocations kept\n",
-                                warm, k, g_tremor_live - live_before);
-                    return false;
+    for (int one_only = 0; one_only < 2; one_only++) {
+        for (int warm = 0; warm < 2; warm++) {
+            for (size_t k = 1; k <= total; k++) {
+                OggVorbisDecoder dec;
+                if (warm) {
+                    CHECK(!decode_file(dec, "stereo_8000.ogg").errored);
+                    dec.reset();
                 }
-            } else {
-                CHECK(outputs_equal(ref, out));
-                dec.reset();
+                g_tremor_fail_in = static_cast<long>(k);
+                g_tremor_fail_one_only = one_only != 0;
+                const DecodeOutput out = decode_file(dec, file);
+                g_tremor_fail_in = 0;
+                g_tremor_fail_one_only = false;
+                g_tremor_failing = false;
+                if (out.errored) {
+                    // The warmed stream's first two allocations are its merged setup
+                    // chunk (codec_setup) and merged codebook chunk (book_param). When
+                    // either alone fails, the heap falls back to separate blocks and
+                    // the stream still decodes.
+                    if (one_only && warm && k <= 2) {
+                        std::printf("    merged chunk %zu failed alone: decode failed\n", k);
+                        return false;
+                    }
+                    dec.reset();
+                    if (g_tremor_live != live_before) {
+                        std::printf("    one_only %d, warm %d, failing at allocation %zu: "
+                                    "%ld allocations kept\n",
+                                    one_only, warm, k, g_tremor_live - live_before);
+                        return false;
+                    }
+                } else {
+                    CHECK(outputs_equal(ref, out));
+                    dec.reset();
+                }
+                CHECK(outputs_equal(ref, decode_file(dec, file)));
             }
-            CHECK(outputs_equal(ref, decode_file(dec, file)));
         }
     }
     CHECK_EQ(g_tremor_live, live_before);

@@ -353,7 +353,11 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   total the last stream used. The first stream therefore allocates about as
   master would; a later stream whose setup fits the kept chunks allocates
   nothing (a stream decoded repeatedly gets there on its third decode: the
-  second allocates the merged chunks). The calloc forms zero the memory, since a reused chunk is not
+  second allocates the merged chunks). Each heap hands out at most `HEAP_MAX_BYTES` (just under
+  2 GB) per stream, so a crafted header that declares more fails cleanly
+  instead of overflowing the `long` running total on 32-bit-`long` hosts; the
+  cap also keeps the merged chunk a valid block size. When the merged chunk
+  can't be allocated, the stream's allocations fall back to separate blocks. The calloc forms zero the memory, since a reused chunk is not
   zeroed. The backends' `free_info` hooks are no-ops, kept so the vtables
   match upstream, and `vorbis_info_clear` no longer walks the setup tables.
   `vorbis_info_init` keeps the heaps (and allocates `codec_setup` from

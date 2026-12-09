@@ -75,7 +75,10 @@ typedef struct vorbis_heap_extra{
 #define HEAP_ALIGN 8
 #define HEAP_ROUND(n) (((n)+HEAP_ALIGN-1)&~(long)(HEAP_ALIGN-1))
 #define HEAP_EXTRA_HDR HEAP_ROUND((long)sizeof(vorbis_heap_extra))
-/* Largest single block: with its header, it must fit a 32-bit long (ESP32) */
+/* Largest single block, and the most a heap may hand out per stream: with its
+   header, it must fit a 32-bit long (ESP32). Capping the per-stream total keeps
+   `used` from overflowing (a crafted header can declare gigabytes of codebook
+   tables) and keeps `want`, the merged chunk's size, a valid block size. */
 #define HEAP_MAX_BYTES (0x7fffffffL-HEAP_EXTRA_HDR-HEAP_ALIGN)
 
 static void *_heap_block(long bytes,int book){
@@ -87,6 +90,7 @@ static void *_heap_alloc(vorbis_info_heap *h,long bytes,int book){
 
   if(bytes<0 || bytes>HEAP_MAX_BYTES)return NULL;
   bytes=HEAP_ROUND(bytes?bytes:1);
+  if(bytes>HEAP_MAX_BYTES-h->used)return NULL;
 
   if(!h->chunk && h->want>0){
     /* the last stream overflowed: replace its blocks with one chunk */
