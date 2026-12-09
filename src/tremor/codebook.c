@@ -417,13 +417,23 @@ static long _book_scratch_round(long bytes){
    `keep` bytes. The current buffer (a lent one included) is used while it is
    big enough; otherwise a heap buffer replaces it, sized straight to the hint
    from earlier streams when that is larger, falling back to `need` if the
-   hint size can't be allocated. A lent buffer is never freed. Returns 0, or
-   -1 if the allocation fails. */
+   hint size can't be allocated. With nothing to keep, an owned buffer is
+   freed before the replacement is allocated. A lent buffer is never freed.
+   Returns 0, or -1 if the allocation fails. */
 static int _book_scratch_reserve(vorbis_info *vi,long keep,long need){
   char *p=NULL;
   long size=need;
   if(need>vi->book_scratch_peak)vi->book_scratch_peak=need;
   if(vi->book_scratch_size>=need)return 0;
+  if(keep<=0){
+    /* nothing to keep: free an owned buffer before allocating its
+       replacement, so the two are never held at once (a lent one is only
+       let go) */
+    if(vi->book_scratch && !vi->book_scratch_lent)_ogg_free(vi->book_scratch);
+    vi->book_scratch=NULL;
+    vi->book_scratch_size=0;
+    vi->book_scratch_lent=0;
+  }
   if(vi->book_scratch_hint>need){
     size=vi->book_scratch_hint;
     p=(char *)_ogg_malloc(size);
