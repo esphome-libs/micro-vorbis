@@ -58,8 +58,11 @@ static long g_tremor_fail_in = 0;
 static bool g_tremor_failing = false;
 
 static bool tremor_alloc_fails() {
-    if (g_tremor_fail_in > 0 && --g_tremor_fail_in == 0) {
-        g_tremor_failing = true;
+    if (g_tremor_fail_in > 0) {
+        g_tremor_fail_in--;
+        if (g_tremor_fail_in == 0) {
+            g_tremor_failing = true;
+        }
     }
     return g_tremor_failing;
 }
@@ -658,10 +661,10 @@ static bool test_allocation_failure_sweep() {
     const char* const file = "stereo_44100.ogg";
     const DecodeOutput ref = reference_decode(file);
     CHECK(!ref.errored);
-    bool ok = false;
     size_t total = 0;
     {
         OggVorbisDecoder dec;
+        bool ok = false;
         const TremorAllocs counts = count_tremor_allocs(dec, file, ok);
         CHECK(ok);
         total = counts.persistent + counts.transient;
