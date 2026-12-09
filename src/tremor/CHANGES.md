@@ -352,8 +352,9 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   else frees everything and has the next stream allocate one chunk of the
   total the last stream used. The first stream therefore allocates about as
   master would; a later stream whose setup fits the kept chunks allocates
-  nothing (a stream decoded repeatedly gets there on its third decode: the
-  second allocates the merged chunks). Each heap hands out at most `HEAP_MAX_BYTES` (just under
+  nothing from them (a stream decoded repeatedly gets there on its third
+  decode: the second allocates the merged chunks). The codebook unpack
+  scratch is separate (see the codebook section). Each heap hands out at most `HEAP_MAX_BYTES` (just under
   2 GB) per stream, so a crafted header that declares more fails cleanly
   instead of overflowing the `long` running total on 32-bit-`long` hosts; the
   cap also keeps the merged chunk a valid block size. When the merged chunk

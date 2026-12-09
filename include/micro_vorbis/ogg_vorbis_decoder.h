@@ -336,13 +336,15 @@ public:
     /// Tremor's block and DSP arenas, and the heaps the setup header is parsed into
     /// (setup structures and codebook tables). The next stream reuses each one when
     /// it is large enough and a larger one replaces it otherwise, so the kept memory
-    /// matches the largest stream seen. A stream that fits what is kept allocates
-    /// nothing: its codebooks are unpacked in the kept DSP arena, which is idle until
-    /// the setup header has been parsed, and only when that is too small is a
-    /// short-lived scratch buffer allocated. The setup heaps are merged into single
+    /// matches the largest stream seen. A stream that fits what is kept makes no setup
+    /// allocations except a short-lived scratch buffer for unpacking its codebooks,
+    /// and none at all when the kept DSP arena, idle until the setup header has been
+    /// parsed, is big enough to unpack them in. The setup heaps are merged into single
     /// chunks one stream after they overflow, so a stream decoded repeatedly gets
-    /// there by its third decode. The next decode() can still return
-    /// OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED if a larger stream needs memory that
+    /// there by its third decode. Codebooks with more than 32 dimensions (no known
+    /// encoder produces them) also allocate a short-lived vector on every decode call.
+    /// The next decode() can therefore still return
+    /// OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED, during setup or decoding, if memory
     /// is unavailable.
     ///
     /// If the stream failed before audio decoding started, or any call returned
