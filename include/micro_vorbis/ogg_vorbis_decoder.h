@@ -341,6 +341,11 @@ public:
     /// decode() can therefore still return OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED
     /// if memory is unavailable.
     ///
+    /// If the stream failed before audio decoding started, or any call returned
+    /// OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED, reset() frees all of Tremor's
+    /// memory instead of keeping it, so a bad stream never sizes the kept buffers and
+    /// recovery starts from a freshly constructed decoder's memory.
+    ///
     /// User configuration is preserved across the reset:
     /// - CRC checking enable/disable (constructor `enable_crc` parameter)
     /// - Downmix target channel count (constructor `channels` parameter)
@@ -473,6 +478,11 @@ private:
     // Decode Pipeline
     // ========================================
 
+    /// @brief decode() itself; decode() wraps it to record failures for reset()
+    OggVorbisResult decode_internal(const uint8_t* input, size_t input_len, uint8_t* output,
+                                    size_t output_size_bytes, size_t& bytes_consumed,
+                                    size_t& bytes_written);
+
     /// @brief Dispatch a demuxed packet to the appropriate state handler
     OggVorbisResult process_packet(const micro_ogg::OggPacket& packet, uint8_t* output,
                                    size_t output_size_bytes, size_t& bytes_written);
@@ -554,6 +564,7 @@ private:
     uint8_t comment_magic_len_{0};    // Bytes accumulated in magic buffer
     bool enable_crc_{false};          // CRC validation setting (passed to OggDemuxer)
     bool received_eos_{false};        // Set once the end-of-stream page has been seen
+    bool release_on_reset_{false};    // Stream failed: reset() frees instead of keeping
     uint8_t requested_channels_{0};   // Output channel count (0 = use file's channel count)
     SpeakerRole sel_[8]{};            // Raw channel selection (role-selecting constructor)
     uint8_t sel_count_{0};            // Roles set in sel_; 0 = none (use requested_channels_)

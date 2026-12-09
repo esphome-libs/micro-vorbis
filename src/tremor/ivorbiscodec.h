@@ -79,6 +79,21 @@ typedef struct vorbis_info{
   int comment_header_seen;
 
   void *codec_setup;
+
+  /* microVorbis: scratch buffer vorbis_book_unpack builds each codebook in
+     (its lengthlist, quantized values and decode-tree work array). It starts
+     as the buffer lent by vorbis_info_lend_scratch, if any, and moves to its
+     own heap buffer when a book needs more; it is let go (a lent buffer is
+     never freed) once the setup header's codebooks are unpacked.
+     book_scratch_hint is the most scratch any setup header whose codebooks
+     all unpacked has needed; it survives vorbis_info_clear_retain
+     (vorbis_info_clear drops it), so a heap scratch is allocated once at that
+     size instead of growing book by book. */
+  void *book_scratch;
+  long  book_scratch_size;
+  long  book_scratch_hint;
+  long  book_scratch_peak;  /* most scratch needed so far in this header */
+  int   book_scratch_lent;  /* book_scratch is the lent buffer */
 } vorbis_info;
 
 /* vorbis_dsp_state buffers the current vorbis audio
@@ -190,8 +205,22 @@ typedef struct vorbis_block{
 
 /* Vorbis PRIMITIVES: general ***************************************/
 
+/* microVorbis: vorbis_info_init takes a zeroed vorbis_info or one left by
+   vorbis_info_clear or vorbis_info_clear_retain. The _retain clear frees the
+   stream's setup but keeps what the next stream can reuse (the codebook
+   scratch size hint); the plain clear frees everything. */
 extern void     vorbis_info_init(vorbis_info *vi);
 extern void     vorbis_info_clear(vorbis_info *vi);
+extern void     vorbis_info_clear_retain(vorbis_info *vi);
+/* microVorbis: lend vi a buffer of `size` bytes to unpack the setup header's
+   codebooks in, before feeding the setup header to vorbis_synthesis_headerin.
+   The decoder lends the DSP arena kept from the last stream: it is idle until
+   vorbis_synthesis_init_ex rebuilds the DSP state, which happens only after
+   the setup header is parsed. vi never frees the buffer and lets go of it
+   before vorbis_synthesis_headerin returns; _vds_init also drops a lent
+   buffer it finds, so the arena can never be in use twice. A NULL buffer or
+   zero size lends nothing. */
+extern void     vorbis_info_lend_scratch(vorbis_info *vi,void *buf,long size);
 
 /* microVorbis: vorbis_block_init and vorbis_synthesis_init_ex take a zeroed
    struct or one left by the matching clear call. The _retain clears reset the

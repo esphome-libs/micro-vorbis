@@ -58,13 +58,19 @@ static void _v_readstring(oggpack_buffer *o,char *buf,int bytes){
 
 /* used by synthesis, which has a full, alloced vi */
 void vorbis_info_init(vorbis_info *vi){
+  long hint=vi->book_scratch_hint;
   memset(vi,0,sizeof(*vi));
+  vi->book_scratch_hint=hint;
   vi->codec_setup=(codec_setup_info *)_ogg_calloc(1,sizeof(codec_setup_info));
 }
 
-void vorbis_info_clear(vorbis_info *vi){
+/* Free everything the stream's headers allocated. Leaves vi to the caller to
+   reset. */
+static void _vorbis_info_free(vorbis_info *vi){
   codec_setup_info     *ci=(codec_setup_info *)vi->codec_setup;
   int i;
+
+  if(vi->book_scratch && !vi->book_scratch_lent)_ogg_free(vi->book_scratch);
 
   if(ci){
 
@@ -111,8 +117,40 @@ void vorbis_info_clear(vorbis_info *vi){
 
     _ogg_free(ci);
   }
+}
 
+void vorbis_info_clear(vorbis_info *vi){
+  _vorbis_info_free(vi);
   memset(vi,0,sizeof(*vi));
+}
+
+void vorbis_info_clear_retain(vorbis_info *vi){
+  long hint=vi->book_scratch_hint;
+  _vorbis_info_free(vi);
+  memset(vi,0,sizeof(*vi));
+  vi->book_scratch_hint=hint;
+}
+
+void vorbis_info_lend_scratch(vorbis_info *vi,void *buf,long size){
+  /* only into an empty scratch: vorbis_info_init leaves it empty, and the
+     codebooks of a header are unpacked once */
+  if(vi->book_scratch || !buf || size<=0)return;
+  vi->book_scratch=buf;
+  vi->book_scratch_size=size;
+  vi->book_scratch_lent=1;
+}
+
+/* Let go of the codebook scratch once the setup header's codebooks are
+   unpacked (freeing it unless it was lent), remembering how much this header
+   needed for the next stream. */
+static void _vorbis_book_scratch_release(vorbis_info *vi){
+  if(vi->book_scratch_peak>vi->book_scratch_hint)
+    vi->book_scratch_hint=vi->book_scratch_peak;
+  if(vi->book_scratch && !vi->book_scratch_lent)_ogg_free(vi->book_scratch);
+  vi->book_scratch=NULL;
+  vi->book_scratch_size=0;
+  vi->book_scratch_peak=0;
+  vi->book_scratch_lent=0;
 }
 
 /* Header packing/unpacking ********************************************/
@@ -196,8 +234,9 @@ static int _vorbis_unpack_books(vorbis_info *vi,oggpack_buffer *opb){
   ci->book_param=(codebook *)_ogg_codebook_calloc(ci->books,sizeof(*ci->book_param));
   if(!ci->book_param)goto err_out;
   for(i=0;i<ci->books;i++){
-    if(vorbis_book_unpack(opb,ci->book_param+i))goto err_out;
+    if(vorbis_book_unpack(opb,ci->book_param+i,vi))goto err_out;
   }
+  _vorbis_book_scratch_release(vi);
 
   /* Each section below reads its count into a local, validates it against
      VI_SETUP_MAX (the old fixed-array size; the 6-bit read +1 can't exceed
@@ -309,7 +348,7 @@ static int _vorbis_unpack_books(vorbis_info *vi,oggpack_buffer *opb){
    with bitstream comments and a third packet that holds the
    codebook. */
 
-int vorbis_synthesis_headerin(vorbis_info *vi,ogg_packet *op){
+static int _vorbis_headerin(vorbis_info *vi,ogg_packet *op){
   oggpack_buffer opb;
   
   if(op){
@@ -380,3 +419,14 @@ int vorbis_synthesis_headerin(vorbis_info *vi,ogg_packet *op){
   return(OV_EBADHEADER);
 }
 
+int vorbis_synthesis_headerin(vorbis_info *vi,ogg_packet *op){
+  int ret=_vorbis_headerin(vi,op);
+  /* microVorbis: let go of a scratch buffer lent for this header on every
+     path, including those that return before unpacking the codebooks */
+  if(vi->book_scratch_lent){
+    vi->book_scratch=NULL;
+    vi->book_scratch_size=0;
+    vi->book_scratch_lent=0;
+  }
+  return ret;
+}

@@ -35,6 +35,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using micro_vorbis::OggVorbisDecoder;
@@ -47,8 +48,29 @@ static std::string g_data_dir;
 // MICRO_VORBIS_TEST_ALLOC_HOOKS, which routes Tremor's _ogg_* allocator macros to the
 // functions below (src/tremor/custom_allocator.h). The demuxer and wrapper allocate
 // elsewhere and are not counted.
-static size_t g_tremor_allocs = 0;  // Successful allocations so far
-static long g_tremor_live = 0;      // Allocations not yet freed
+static long g_tremor_live = 0;  // Allocations not yet freed
+// Allocations made since count_tremor_allocs() started its window and not yet freed
+static std::unordered_set<void*> g_tremor_window;
+static size_t g_tremor_window_freed = 0;  // Window allocations freed inside the window
+// When nonzero, the allocation this many calls from now fails (1 = the next one), and
+// so does every one after it until g_tremor_failing is cleared
+static long g_tremor_fail_in = 0;
+static bool g_tremor_failing = false;
+
+static bool tremor_alloc_fails() {
+    if (g_tremor_fail_in > 0) {
+        g_tremor_fail_in--;
+        if (g_tremor_fail_in == 0) {
+            g_tremor_failing = true;
+        }
+    }
+    return g_tremor_failing;
+}
+
+static void note_tremor_alloc(void* p) {
+    g_tremor_live++;
+    g_tremor_window.insert(p);
+}
 
 extern "C" {
 void* micro_vorbis_test_malloc(size_t size);
@@ -57,28 +79,34 @@ void* micro_vorbis_test_realloc(void* ptr, size_t size);
 void micro_vorbis_test_free(void* ptr);
 
 void* micro_vorbis_test_malloc(size_t size) {
+    if (tremor_alloc_fails()) {
+        return nullptr;
+    }
     void* p = std::malloc(size);
     if (p) {
-        g_tremor_allocs++;
-        g_tremor_live++;
+        note_tremor_alloc(p);
     }
     return p;
 }
 
 void* micro_vorbis_test_calloc(size_t count, size_t size) {
+    if (tremor_alloc_fails()) {
+        return nullptr;
+    }
     void* p = std::calloc(count, size);
     if (p) {
-        g_tremor_allocs++;
-        g_tremor_live++;
+        note_tremor_alloc(p);
     }
     return p;
 }
 
 void* micro_vorbis_test_realloc(void* ptr, size_t size) {
+    if (tremor_alloc_fails()) {
+        return nullptr;
+    }
     void* p = std::realloc(ptr, size);
     if (p && !ptr) {
-        g_tremor_allocs++;
-        g_tremor_live++;
+        note_tremor_alloc(p);
     }
     return p;
 }
@@ -86,6 +114,9 @@ void* micro_vorbis_test_realloc(void* ptr, size_t size) {
 void micro_vorbis_test_free(void* ptr) {
     if (ptr) {
         g_tremor_live--;
+        if (g_tremor_window.erase(ptr) > 0) {
+            g_tremor_window_freed++;
+        }
     }
     std::free(ptr);
 }
@@ -454,30 +485,46 @@ static bool test_reset_arena_reuse() {
     return true;
 }
 
-// Tremor allocations made while decoding `file` from its first page
-static size_t count_tremor_allocs(OggVorbisDecoder& dec, const char* file, bool& ok) {
-    const size_t before = g_tremor_allocs;
+// Tremor allocations made while decoding `file` from its first page: those still
+// live at the end (persistent) and those freed during the decode (transient)
+struct TremorAllocs {
+    size_t persistent{0};
+    size_t transient{0};
+};
+
+static TremorAllocs count_tremor_allocs(OggVorbisDecoder& dec, const char* file, bool& ok) {
+    g_tremor_window.clear();
+    g_tremor_window_freed = 0;
     DecodeOutput out = decode_file(dec, file);
     ok = out.eos && !out.errored;
-    return g_tremor_allocs - before;
+    TremorAllocs counts;
+    counts.persistent = g_tremor_window.size();
+    counts.transient = g_tremor_window_freed;
+    g_tremor_window.clear();
+    return counts;
 }
 
 static bool test_reset_arena_allocations() {
     // Tremor allocates the same way every time it decodes a given file, so the counts
-    // show whether reset() kept the block and DSP arenas: a stream that fits both kept
-    // arenas makes exactly two fewer Tremor allocations than on a fresh decoder, and a
-    // stream that outgrows both makes the same number. The files are in order of
-    // increasing block and DSP arena size.
+    // show what reset() kept:
+    // - The block and DSP arenas: a stream that fits both kept arenas leaves exactly two
+    //   fewer persistent allocations than on a fresh decoder, and a stream that outgrows
+    //   both leaves the same number.
+    // - The codebook scratch: unpacking a stream's codebooks borrows the kept DSP arena
+    //   when it is big enough, and otherwise allocates the scratch once, at the size kept
+    //   from earlier streams. Either way it is the only transient allocation.
+    // The files are in order of increasing block and DSP arena size.
     const char* const files[] = {"mono_44100.ogg", "stereo_44100.ogg", "surround51_48000.ogg",
                                  "surround71_48000.ogg"};
     const size_t n = sizeof(files) / sizeof(files[0]);
     bool ok = false;
 
-    size_t fresh[n];
+    TremorAllocs fresh[n];
     for (size_t i = 0; i < n; i++) {
         OggVorbisDecoder dec;
         fresh[i] = count_tremor_allocs(dec, files[i], ok);
         CHECK(ok);
+        CHECK(fresh[i].transient >= 1);
     }
 
     const long live_before = g_tremor_live;
@@ -486,20 +533,169 @@ static bool test_reset_arena_allocations() {
         // Growing: each stream outgrows both arenas, so reset() kept nothing it can use
         for (size_t i = 0; i < n; i++) {
             dec.reset();
-            CHECK_EQ(count_tremor_allocs(dec, files[i], ok), fresh[i]);
+            CHECK_EQ(count_tremor_allocs(dec, files[i], ok).persistent, fresh[i].persistent);
             CHECK(ok);
         }
-        // Same size or shrinking: every stream fits the 7.1 arenas, so neither is allocated
+        // Same size or shrinking: every stream fits the 7.1 arenas, so neither is
+        // allocated, and every stream's codebook scratch fits the kept DSP arena
         for (size_t i = n; i-- > 0;) {
             dec.reset();
-            CHECK_EQ(count_tremor_allocs(dec, files[i], ok), fresh[i] - 2);
+            const TremorAllocs warm = count_tremor_allocs(dec, files[i], ok);
             CHECK(ok);
+            CHECK_EQ(warm.persistent, fresh[i].persistent - 2);
+            CHECK_EQ(warm.transient, 0);
         }
         // After reset() only the two kept arenas remain
         dec.reset();
         CHECK_EQ(g_tremor_live, live_before + 2);
     }
     // Destroying the decoder frees everything Tremor allocated, the kept arenas included
+    CHECK_EQ(g_tremor_live, live_before);
+
+    // stereo_8000.ogg's codebooks need more scratch than its DSP arena holds, so a
+    // repeated decode falls back to one heap scratch, allocated once at the kept size
+    {
+        OggVorbisDecoder dec;
+        const TremorAllocs first = count_tremor_allocs(dec, "stereo_8000.ogg", ok);
+        CHECK(ok);
+        dec.reset();
+        const TremorAllocs warm = count_tremor_allocs(dec, "stereo_8000.ogg", ok);
+        CHECK(ok);
+        CHECK_EQ(warm.persistent, first.persistent - 2);
+        CHECK_EQ(warm.transient, 1);
+    }
+    CHECK_EQ(g_tremor_live, live_before);
+    return true;
+}
+
+// Zero the last byte of a stream's setup header (its third packet), so the whole
+// header parses (and allocates) and then fails its final framing check. Walks the Ogg
+// page lacing; returns false if the packet can't be found.
+static bool break_setup_header_end(std::vector<uint8_t>& data) {
+    size_t pos = 0;
+    int packet = 0;
+    while (pos + 27 <= data.size()) {
+        const size_t segments = data[pos + 26];
+        size_t body = pos + 27 + segments;
+        if (body > data.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < segments; i++) {
+            const uint8_t lace = data[pos + 27 + i];
+            body += lace;
+            if (lace < 255) {
+                if (packet == 2) {
+                    if (body == 0 || body > data.size()) {
+                        return false;
+                    }
+                    data[body - 1] = 0;
+                    return true;
+                }
+                packet++;
+            }
+        }
+        pos = body;
+    }
+    return false;
+}
+
+static bool test_reset_after_failure_releases() {
+    // reset() keeps Tremor's buffers only after a stream that reached audio decoding.
+    // After one that failed earlier, or any allocation failure, it frees them all, so a
+    // bad stream can't size what is kept or leave memory pinned that the next stream
+    // needs, and reset() recovers the decoder.
+    std::vector<uint8_t> bad = read_file("surround51_48000.ogg");
+    CHECK(break_setup_header_end(bad));
+    const DecodeOutput ref = reference_decode("stereo_44100.ogg");
+    CHECK(!ref.errored);
+
+    const long live_before = g_tremor_live;
+    {
+        OggVorbisDecoder dec;
+        CHECK(outputs_equal(ref, decode_file(dec, "stereo_44100.ogg")));
+        dec.reset();
+        CHECK(g_tremor_live > live_before);  // a decoded stream's buffers are kept
+
+        // A setup header that fails at its very end, after everything in it parsed
+        DecodeOutput out = decode_stream(dec, bad.data(), bad.size());
+        CHECK(out.errored);
+        CHECK(!out.header_ready);
+        dec.reset();
+        CHECK_EQ(g_tremor_live, live_before);
+        CHECK(outputs_equal(ref, decode_file(dec, "stereo_44100.ogg")));
+
+        // Running out of memory: every Tremor allocation of a stream fails
+        dec.reset();
+        CHECK(g_tremor_live > live_before);
+        g_tremor_fail_in = 1;
+        out = decode_file(dec, "stereo_44100.ogg");
+        g_tremor_fail_in = 0;
+        g_tremor_failing = false;
+        CHECK(out.errored);
+        dec.reset();
+        CHECK_EQ(g_tremor_live, live_before);
+        CHECK(outputs_equal(ref, decode_file(dec, "stereo_44100.ogg")));
+
+        // Abandoning a stream partway through its headers is not a failure: nothing
+        // kept is freed (the stream may add to what is kept)
+        dec.reset();
+        const long kept = g_tremor_live;
+        std::vector<uint8_t> partial = read_file("stereo_44100.ogg");
+        CHECK(partial.size() > 200);
+        out = decode_stream(dec, partial.data(), 200);
+        CHECK(!out.errored);
+        dec.reset();
+        CHECK(g_tremor_live >= kept);
+    }
+    CHECK_EQ(g_tremor_live, live_before);
+    return true;
+}
+
+static bool test_allocation_failure_sweep() {
+    // Fail every Tremor allocation from the k-th on, for every k a stream reaches. The
+    // decode must either fail cleanly or, where a kept buffer or a fallback absorbed
+    // the failure, decode bit-exact. After a failure reset() must free everything, and
+    // the decoder must then decode bit-exact again. Covered on a fresh decoder (nothing
+    // kept) and on one warmed by stereo_8000.ogg, whose kept arenas the stream outgrows
+    // and whose DSP arena is too small to lend as codebook scratch.
+    const char* const file = "stereo_44100.ogg";
+    const DecodeOutput ref = reference_decode(file);
+    CHECK(!ref.errored);
+    size_t total = 0;
+    {
+        OggVorbisDecoder dec;
+        bool ok = false;
+        const TremorAllocs counts = count_tremor_allocs(dec, file, ok);
+        CHECK(ok);
+        total = counts.persistent + counts.transient;
+    }
+
+    const long live_before = g_tremor_live;
+    for (int warm = 0; warm < 2; warm++) {
+        for (size_t k = 1; k <= total; k++) {
+            OggVorbisDecoder dec;
+            if (warm) {
+                CHECK(!decode_file(dec, "stereo_8000.ogg").errored);
+                dec.reset();
+            }
+            g_tremor_fail_in = static_cast<long>(k);
+            const DecodeOutput out = decode_file(dec, file);
+            g_tremor_fail_in = 0;
+            g_tremor_failing = false;
+            if (out.errored) {
+                dec.reset();
+                if (g_tremor_live != live_before) {
+                    std::printf("    warm %d, failing from allocation %zu: %ld allocations kept\n",
+                                warm, k, g_tremor_live - live_before);
+                    return false;
+                }
+            } else {
+                CHECK(outputs_equal(ref, out));
+                dec.reset();
+            }
+            CHECK(outputs_equal(ref, decode_file(dec, file)));
+        }
+    }
     CHECK_EQ(g_tremor_live, live_before);
     return true;
 }
@@ -1455,6 +1651,8 @@ static const TestCase TESTS[] = {
     {"reset_reuse", test_reset_reuse},
     {"reset_arena_reuse", test_reset_arena_reuse},
     {"reset_arena_allocations", test_reset_arena_allocations},
+    {"reset_after_failure_releases", test_reset_after_failure_releases},
+    {"allocation_failure_sweep", test_allocation_failure_sweep},
     {"downmix_mono_from_stereo", test_downmix_mono_from_stereo},
     {"upmix_stereo_from_mono", test_upmix_stereo_from_mono},
     {"downmix_stereo_from_multichannel", test_downmix_stereo_from_multichannel},

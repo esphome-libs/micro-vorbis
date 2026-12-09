@@ -56,7 +56,10 @@ typedef struct codebook{
 } codebook;
 
 extern void vorbis_book_clear(codebook *b);
-extern int  vorbis_book_unpack(oggpack_buffer *b,codebook *c);
+/* microVorbis: builds the book in vi's codebook scratch buffer (see
+   vorbis_info::book_scratch), growing it as needed */
+struct vorbis_info;
+extern int  vorbis_book_unpack(oggpack_buffer *b,codebook *c,struct vorbis_info *vi);
 
 extern long vorbis_book_decode(codebook *book, oggpack_buffer *b);
 extern long vorbis_book_decodevs_add(codebook *book, ogg_int32_t *a,

@@ -59,9 +59,8 @@ struct OggVorbisDecoder::TremorState {
     vorbis_info vi{};
     vorbis_dsp_state vd{};
     vorbis_block vb{};
-    // vd and vb keep their arena allocations across reset(); these flags only record
-    // how far the current stream's setup got.
-    bool info_initialized{false};
+    // vi, vd and vb keep their reusable allocations across reset(); these flags only
+    // record how far the current stream's setup got.
     bool dsp_initialized{false};
     bool block_initialized{false};
 };
@@ -312,35 +311,40 @@ OggVorbisDecoder::OggVorbisDecoder(const SpeakerRole* roles, uint8_t count, bool
 }
 
 OggVorbisDecoder::~OggVorbisDecoder() {
-    // Free all Tremor state, including the block and DSP arenas that reset() keeps.
-    // Both clears accept a zeroed or retained struct, so they run whatever stage the
-    // stream reached. ogg_demuxer_ and tremor_ are then freed by unique_ptr.
+    // Free all Tremor state, including what reset() keeps. The clears accept a zeroed
+    // or retained struct, so they run whatever stage the stream reached. ogg_demuxer_
+    // and tremor_ are then freed by unique_ptr.
     if (this->tremor_) {
         vorbis_block_clear(&this->tremor_->vb);
         vorbis_dsp_clear(&this->tremor_->vd);
-        if (this->tremor_->info_initialized) {
-            vorbis_info_clear(&this->tremor_->vi);
-        }
+        vorbis_info_clear(&this->tremor_->vi);
     }
 }
 
 void OggVorbisDecoder::reset() {
     // Clear Tremor decode state but keep the block and DSP arena allocations: the next
     // stream's vorbis_block_init()/vorbis_synthesis_init_ex() reuse them when they are
-    // large enough and replace them otherwise. The arenas are retained even when their
-    // stream never finished initializing. vorbis_info (setup structs and codebook
-    // tables) is freed, since it is rebuilt from the next stream's setup header. The
+    // large enough and replace them otherwise. vorbis_info's setup structs and codebook
+    // tables are freed, since they are rebuilt from the next stream's setup header; it
+    // keeps the codebook scratch size so the next stream allocates that once. The
     // demuxer and its buffer are kept as well (reset below).
+    //
+    // After a failed stream (see release_on_reset_) everything Tremor holds is freed
+    // instead, so the next stream starts from a fresh decoder's memory.
     if (this->tremor_) {
-        vorbis_block_clear_retain(&this->tremor_->vb);
-        vorbis_dsp_clear_retain(&this->tremor_->vd);
+        if (this->release_on_reset_) {
+            vorbis_block_clear(&this->tremor_->vb);
+            vorbis_dsp_clear(&this->tremor_->vd);
+            vorbis_info_clear(&this->tremor_->vi);
+        } else {
+            vorbis_block_clear_retain(&this->tremor_->vb);
+            vorbis_dsp_clear_retain(&this->tremor_->vd);
+            vorbis_info_clear_retain(&this->tremor_->vi);
+        }
         this->tremor_->block_initialized = false;
         this->tremor_->dsp_initialized = false;
-        if (this->tremor_->info_initialized) {
-            vorbis_info_clear(&this->tremor_->vi);
-            this->tremor_->info_initialized = false;
-        }
     }
+    this->release_on_reset_ = false;
 
     if (this->ogg_demuxer_) {
         this->ogg_demuxer_->reset();
@@ -363,6 +367,24 @@ void OggVorbisDecoder::reset() {
 OggVorbisResult OggVorbisDecoder::decode(const uint8_t* input, size_t input_len, uint8_t* output,
                                          size_t output_size_bytes, size_t& bytes_consumed,
                                          size_t& bytes_written) {
+    const OggVorbisResult result = this->decode_internal(
+        input, input_len, output, output_size_bytes, bytes_consumed, bytes_written);
+    // Only a stream that reached audio decoding may size what reset() keeps. One that
+    // failed before then may have been sized by a crafted header (a setup that parses
+    // most of the way can ask for megabytes), and after an allocation failure the kept
+    // buffers may hold memory the next stream needs. Either way reset() frees
+    // everything, so it always recovers.
+    if (result == OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED ||
+        (result < 0 && result != OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL &&
+         this->state_ != STATE_DECODING)) {
+        this->release_on_reset_ = true;
+    }
+    return result;
+}
+
+OggVorbisResult OggVorbisDecoder::decode_internal(const uint8_t* input, size_t input_len,
+                                                  uint8_t* output, size_t output_size_bytes,
+                                                  size_t& bytes_consumed, size_t& bytes_written) {
     // Initialize output parameters before any early returns
     bytes_consumed = 0;
     bytes_written = 0;
@@ -614,7 +636,6 @@ OggVorbisResult OggVorbisDecoder::handle_identification_packet(const uint8_t* pa
 
     // Initialize tremor info structure
     vorbis_info_init(&this->tremor_->vi);
-    this->tremor_->info_initialized = true;
 
     // vorbis_info_init() allocates codec_setup; a NULL result is OOM, not invalid input.
     if (this->tremor_->vi.codec_setup == nullptr) {
@@ -730,6 +751,13 @@ OggVorbisResult OggVorbisDecoder::handle_setup_packet(const uint8_t* packet_data
     if (granule_pos != 0 && static_cast<uint64_t>(granule_pos) != INVALID_GRANULE_POSITION) {
         return OGG_VORBIS_DECODER_ERROR_INPUT_INVALID;
     }
+
+    // The DSP arena kept from the last stream is idle until vorbis_synthesis_init_ex()
+    // below rebuilds the DSP state, so lend it as scratch for unpacking the codebooks.
+    // Tremor lets go of it before headerin() returns. On a fresh decoder, or after
+    // reset() freed everything, there is no arena and the scratch comes from the heap.
+    vorbis_info_lend_scratch(&this->tremor_->vi, this->tremor_->vd.setup_arena_data,
+                             this->tremor_->vd.setup_arena_capacity);
 
     // Feed the setup header to tremor
     ogg_packet op =
