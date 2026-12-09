@@ -413,13 +413,16 @@ static long _book_scratch_round(long bytes){
   return (bytes+BOOK_SCRATCH_ALIGN-1)&~(long)(BOOK_SCRATCH_ALIGN-1);
 }
 
-/* Grow vi's codebook scratch to at least `need` bytes, keeping its first `keep`
-   bytes. Grows straight to the size hint from earlier streams when that is
-   larger, falling back to `need` if the hint size can't be allocated. Returns
-   0, or -1 if the allocation fails. */
+/* Make vi's codebook scratch hold at least `need` bytes, keeping its first
+   `keep` bytes. The current buffer (a lent one included) is used while it is
+   big enough; otherwise a heap buffer replaces it, sized straight to the hint
+   from earlier streams when that is larger, falling back to `need` if the
+   hint size can't be allocated. A lent buffer is never freed. Returns 0, or
+   -1 if the allocation fails. */
 static int _book_scratch_reserve(vorbis_info *vi,long keep,long need){
   char *p=NULL;
   long size=need;
+  if(need>vi->book_scratch_peak)vi->book_scratch_peak=need;
   if(vi->book_scratch_size>=need)return 0;
   if(vi->book_scratch_hint>need){
     size=vi->book_scratch_hint;
@@ -431,9 +434,10 @@ static int _book_scratch_reserve(vorbis_info *vi,long keep,long need){
     if(!p)return -1;
   }
   if(keep>0)memcpy(p,vi->book_scratch,keep);
-  if(vi->book_scratch)_ogg_free(vi->book_scratch);
+  if(vi->book_scratch && !vi->book_scratch_lent)_ogg_free(vi->book_scratch);
   vi->book_scratch=p;
   vi->book_scratch_size=size;
+  vi->book_scratch_lent=0;
   return 0;
 }
 

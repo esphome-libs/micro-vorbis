@@ -752,6 +752,13 @@ OggVorbisResult OggVorbisDecoder::handle_setup_packet(const uint8_t* packet_data
         return OGG_VORBIS_DECODER_ERROR_INPUT_INVALID;
     }
 
+    // The DSP arena kept from the last stream is idle until vorbis_synthesis_init_ex()
+    // below rebuilds the DSP state, so lend it as scratch for unpacking the codebooks.
+    // Tremor lets go of it before headerin() returns. On a fresh decoder, or after
+    // reset() freed everything, there is no arena and the scratch comes from the heap.
+    vorbis_info_lend_scratch(&this->tremor_->vi, this->tremor_->vd.setup_arena_data,
+                             this->tremor_->vd.setup_arena_capacity);
+
     // Feed the setup header to tremor
     ogg_packet op =
         make_ogg_packet(packet_data, packet_len, false, false, granule_pos, this->packet_count_);

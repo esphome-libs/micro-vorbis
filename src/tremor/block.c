@@ -318,6 +318,15 @@ static int _vds_init(vorbis_dsp_state *v,vorbis_info *vi,const unsigned char *ke
 
   if(ci==NULL) return 1;
 
+  /* The decoder lends this arena to vi as codebook scratch while the setup
+     header is parsed (vorbis_info_lend_scratch). headerin lets go of it
+     before returning; drop it here too so the arena is never in use twice. */
+  if(vi->book_scratch_lent){
+    vi->book_scratch=NULL;
+    vi->book_scratch_size=0;
+    vi->book_scratch_lent=0;
+  }
+
   arena=v->setup_arena_data;
   capacity=v->setup_arena_capacity;
   memset(v,0,sizeof(*v));

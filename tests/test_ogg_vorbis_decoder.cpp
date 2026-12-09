@@ -507,8 +507,9 @@ static bool test_reset_arena_allocations() {
     // - The block and DSP arenas: a stream that fits both kept arenas leaves exactly two
     //   fewer persistent allocations than on a fresh decoder, and a stream that outgrows
     //   both leaves the same number.
-    // - The codebook scratch size: once a decoder has unpacked a stream's codebooks,
-    //   unpacking them again allocates the scratch once, the only transient allocation.
+    // - The codebook scratch: unpacking a stream's codebooks borrows the kept DSP arena
+    //   when it is big enough, and otherwise allocates the scratch once, at the size kept
+    //   from earlier streams. Either way it is the only transient allocation.
     // The files are in order of increasing block and DSP arena size.
     const char* const files[] = {"mono_44100.ogg", "stereo_44100.ogg", "surround51_48000.ogg",
                                  "surround71_48000.ogg"};
@@ -533,19 +534,33 @@ static bool test_reset_arena_allocations() {
             CHECK(ok);
         }
         // Same size or shrinking: every stream fits the 7.1 arenas, so neither is
-        // allocated, and the scratch is allocated once at the size kept from before
+        // allocated, and every stream's codebook scratch fits the kept DSP arena
         for (size_t i = n; i-- > 0;) {
             dec.reset();
             const TremorAllocs warm = count_tremor_allocs(dec, files[i], ok);
             CHECK(ok);
             CHECK_EQ(warm.persistent, fresh[i].persistent - 2);
-            CHECK_EQ(warm.transient, 1);
+            CHECK_EQ(warm.transient, 0);
         }
         // After reset() only the two kept arenas remain
         dec.reset();
         CHECK_EQ(g_tremor_live, live_before + 2);
     }
     // Destroying the decoder frees everything Tremor allocated, the kept arenas included
+    CHECK_EQ(g_tremor_live, live_before);
+
+    // stereo_8000.ogg's codebooks need more scratch than its DSP arena holds, so a
+    // repeated decode falls back to one heap scratch, allocated once at the kept size
+    {
+        OggVorbisDecoder dec;
+        const TremorAllocs first = count_tremor_allocs(dec, "stereo_8000.ogg", ok);
+        CHECK(ok);
+        dec.reset();
+        const TremorAllocs warm = count_tremor_allocs(dec, "stereo_8000.ogg", ok);
+        CHECK(ok);
+        CHECK_EQ(warm.persistent, first.persistent - 2);
+        CHECK_EQ(warm.transient, 1);
+    }
     CHECK_EQ(g_tremor_live, live_before);
     return true;
 }
