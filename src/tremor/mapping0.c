@@ -46,16 +46,11 @@
    struct anymore - vorbis_info_mapping0 itself is the "look". */
 
 static void mapping0_free_info(vorbis_info_mapping *i){
-  vorbis_info_mapping0 *info=(vorbis_info_mapping0 *)i;
-  if(info){
-    /* the struct is calloc'd, so these are NULL until mapping0_unpack
-       allocates them; safe on partially-initialized structs */
-    _ogg_free(info->chmuxlist);
-    _ogg_free(info->coupling_mag);
-    _ogg_free(info->coupling_ang);
-    memset(info,0,sizeof(*info));
-    _ogg_free(info);
-  }
+  /* microVorbis: the info struct and its arrays live in the vorbis_info's
+     setup heap (_vorbis_info_alloc), released with it by vorbis_info_clear /
+     vorbis_info_clear_retain. Nothing to free here; the slot is kept so the
+     vtable matches upstream. */
+  (void)i;
 }
 
 static void mapping0_free_look(vorbis_look_mapping *look){
@@ -131,7 +126,7 @@ static int ilog(unsigned int v){
 /* also responsible for range checking */
 static vorbis_info_mapping *mapping0_unpack(vorbis_info *vi,oggpack_buffer *opb){
   int i,b;
-  vorbis_info_mapping0 *info=(vorbis_info_mapping0 *)_ogg_calloc(1,sizeof(*info));
+  vorbis_info_mapping0 *info=(vorbis_info_mapping0 *)_vorbis_info_calloc(vi,1,sizeof(*info));
   codec_setup_info     *ci=(codec_setup_info *)vi->codec_setup;
 
   if(!info)goto err_out;
@@ -147,7 +142,7 @@ static vorbis_info_mapping *mapping0_unpack(vorbis_info *vi,oggpack_buffer *opb)
      submap loop below never fills it (submaps==1), so always allocate it
      zeroed and sized to the channel count */
   if(vi->channels<1 || vi->channels>VIM_CHANNELS)goto err_out;
-  info->chmuxlist=(int *)_ogg_calloc(vi->channels,sizeof(*info->chmuxlist));
+  info->chmuxlist=(int *)_vorbis_info_calloc(vi,vi->channels,sizeof(*info->chmuxlist));
   if(!info->chmuxlist)goto err_out;
 
   b=oggpack_read(opb,1);
@@ -157,9 +152,9 @@ static vorbis_info_mapping *mapping0_unpack(vorbis_info *vi,oggpack_buffer *opb)
     if(info->coupling_steps<=0 || info->coupling_steps>VIM_COUPLES)
       goto err_out;
     info->coupling_mag=(int *)
-      _ogg_malloc(info->coupling_steps*sizeof(*info->coupling_mag));
+      _vorbis_info_alloc(vi,info->coupling_steps*(long)sizeof(*info->coupling_mag));
     info->coupling_ang=(int *)
-      _ogg_malloc(info->coupling_steps*sizeof(*info->coupling_ang));
+      _vorbis_info_alloc(vi,info->coupling_steps*(long)sizeof(*info->coupling_ang));
     if(!info->coupling_mag || !info->coupling_ang)goto err_out;
     for(i=0;i<info->coupling_steps;i++){
       int testM=info->coupling_mag[i]=oggpack_read(opb,ilog(vi->channels));
@@ -195,7 +190,6 @@ static vorbis_info_mapping *mapping0_unpack(vorbis_info *vi,oggpack_buffer *opb)
   return info;
 
  err_out:
-  mapping0_free_info(info);
   return(NULL);
 }
 

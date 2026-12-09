@@ -56,78 +56,151 @@ static void _v_readstring(oggpack_buffer *o,char *buf,int bytes){
    header-sequence check in vorbis_synthesis_headerin still enforces ordering.
    See _vorbis_unpack_comment below, which validates and skips the packet. */
 
+/* microVorbis: setup heaps ************************************************/
+
+/* An allocation bumps the heap's chunk when it fits. When it does not (or
+   there is no chunk yet, as on a decoder's first stream) it gets its own heap
+   block, exactly its size, linked on the extra list. Nothing is freed on its
+   own. Between streams, vorbis_info_clear_retain empties the heap: if every
+   allocation fit the chunk, the chunk is kept as is; otherwise the chunk and
+   the extra blocks are freed, and the next stream's first allocation
+   allocates one chunk the size of everything that stream used. So the first
+   stream costs what individual allocations would, and a later stream whose
+   setup fits the kept chunk allocates nothing. How much fits depends on the
+   setup header's codebooks and structs, not on channels or block size. */
+typedef struct vorbis_heap_extra{
+  struct vorbis_heap_extra *next;
+} vorbis_heap_extra;
+
+#define HEAP_ALIGN 8
+#define HEAP_ROUND(n) (((n)+HEAP_ALIGN-1)&~(long)(HEAP_ALIGN-1))
+#define HEAP_EXTRA_HDR HEAP_ROUND((long)sizeof(vorbis_heap_extra))
+/* Largest single block, and the most a heap may hand out per stream: with its
+   header, it must fit a 32-bit long (ESP32). Capping the per-stream total keeps
+   `used` from overflowing (a crafted header can declare gigabytes of codebook
+   tables) and keeps `want`, the merged chunk's size, a valid block size. */
+#define HEAP_MAX_BYTES (0x7fffffffL-HEAP_EXTRA_HDR-HEAP_ALIGN)
+
+static void *_heap_block(long bytes,int book){
+  return book?_ogg_codebook_malloc(bytes):_ogg_malloc(bytes);
+}
+
+static void *_heap_alloc(vorbis_info_heap *h,long bytes,int book){
+  vorbis_heap_extra *e;
+
+  if(bytes<0 || bytes>HEAP_MAX_BYTES)return NULL;
+  bytes=HEAP_ROUND(bytes?bytes:1);
+  if(bytes>HEAP_MAX_BYTES-h->used)return NULL;
+
+  if(!h->chunk && h->want>0){
+    /* the last stream overflowed: replace its blocks with one chunk */
+    h->chunk=_heap_block(h->want,book);
+    h->chunk_size=h->chunk?h->want:0;
+    h->chunk_used=0;
+    h->want=0;
+  }
+
+  if(h->chunk && h->chunk_size-h->chunk_used>=bytes){
+    void *p=(char *)h->chunk+h->chunk_used;
+    h->chunk_used+=bytes;
+    h->used+=bytes;
+    return p;
+  }
+
+  e=(vorbis_heap_extra *)_heap_block(HEAP_EXTRA_HDR+bytes,book);
+  if(!e)return NULL;
+  e->next=(vorbis_heap_extra *)h->extra;
+  h->extra=e;
+  h->used+=bytes;
+  return (char *)e+HEAP_EXTRA_HDR;
+}
+
+static void *_heap_calloc(vorbis_info_heap *h,long count,long size,int book){
+  void *p;
+  if(count<0 || size<0)return NULL;
+  if(size && count>HEAP_MAX_BYTES/size)return NULL;
+  p=_heap_alloc(h,count*size,book);
+  if(p)memset(p,0,count*size);
+  return p;
+}
+
+static void _heap_free_blocks(vorbis_info_heap *h){
+  vorbis_heap_extra *e=(vorbis_heap_extra *)h->extra;
+  while(e){
+    vorbis_heap_extra *next=e->next;
+    _ogg_free(e);
+    e=next;
+  }
+  if(h->chunk)_ogg_free(h->chunk);
+  h->chunk=NULL;
+  h->chunk_size=0;
+  h->chunk_used=0;
+  h->extra=NULL;
+}
+
+static void _heap_free(vorbis_info_heap *h){
+  _heap_free_blocks(h);
+  memset(h,0,sizeof(*h));
+}
+
+static void _heap_clear_retain(vorbis_info_heap *h){
+  if(h->extra){
+    h->want=h->used;
+    _heap_free_blocks(h);
+  }
+  h->chunk_used=0;
+  h->used=0;
+}
+
+void *_vorbis_info_alloc(vorbis_info *vi,long bytes){
+  return _heap_alloc(&vi->info_heap,bytes,0);
+}
+
+void *_vorbis_info_calloc(vorbis_info *vi,long count,long size){
+  return _heap_calloc(&vi->info_heap,count,size,0);
+}
+
+void *_vorbis_book_alloc(vorbis_info *vi,long bytes){
+  return _heap_alloc(&vi->book_heap,bytes,1);
+}
+
+void *_vorbis_book_calloc(vorbis_info *vi,long count,long size){
+  return _heap_calloc(&vi->book_heap,count,size,1);
+}
+
 /* used by synthesis, which has a full, alloced vi */
 void vorbis_info_init(vorbis_info *vi){
+  vorbis_info_heap info_heap=vi->info_heap;
+  vorbis_info_heap book_heap=vi->book_heap;
   long hint=vi->book_scratch_hint;
   memset(vi,0,sizeof(*vi));
+  vi->info_heap=info_heap;
+  vi->book_heap=book_heap;
   vi->book_scratch_hint=hint;
-  vi->codec_setup=(codec_setup_info *)_ogg_calloc(1,sizeof(codec_setup_info));
+  vi->codec_setup=(codec_setup_info *)
+    _vorbis_info_calloc(vi,1,sizeof(codec_setup_info));
 }
 
-/* Free everything the stream's headers allocated. Leaves vi to the caller to
-   reset. */
-static void _vorbis_info_free(vorbis_info *vi){
-  codec_setup_info     *ci=(codec_setup_info *)vi->codec_setup;
-  int i;
-
-  if(vi->book_scratch && !vi->book_scratch_lent)_ogg_free(vi->book_scratch);
-
-  if(ci){
-
-    /* unpack allocates each section's table(s) before setting its count, so
-       a nonzero count implies non-NULL tables; the pointer guards below are
-       defensive. _ogg_free(NULL) is a no-op. */
-    if(ci->mode_param){
-      for(i=0;i<ci->modes;i++)
-	if(ci->mode_param[i])_ogg_free(ci->mode_param[i]);
-      _ogg_free(ci->mode_param);
-    }
-
-    if(ci->map_param){ /* unpack does the range checking */
-      for(i=0;i<ci->maps;i++)
-	if(ci->map_param[i])
-	  _mapping_P[ci->map_type[i]]->free_info(ci->map_param[i]);
-      _ogg_free(ci->map_param);
-    }
-    _ogg_free(ci->map_type);
-
-    if(ci->floor_param){ /* unpack does the range checking */
-      for(i=0;i<ci->floors;i++)
-	if(ci->floor_param[i])
-	  _floor_P[ci->floor_type[i]]->free_info(ci->floor_param[i]);
-      _ogg_free(ci->floor_param);
-    }
-    _ogg_free(ci->floor_type);
-
-    if(ci->residue_param){ /* unpack does the range checking */
-      for(i=0;i<ci->residues;i++)
-	if(ci->residue_param[i])
-	  _residue_P[ci->residue_type[i]]->free_info(ci->residue_param[i]);
-      _ogg_free(ci->residue_param);
-    }
-    _ogg_free(ci->residue_type);
-
-    _ogg_free(ci->time_type);
-
-    if(ci->book_param){
-      for(i=0;i<ci->books;i++)
-	vorbis_book_clear(ci->book_param+i);
-      _ogg_free(ci->book_param);
-    }
-
-    _ogg_free(ci);
-  }
-}
-
+/* microVorbis: codec_setup and everything under it live in the setup heaps,
+   so clearing frees no struct on its own. The backends' free_info hooks are
+   no-ops for this reason and are not called. */
 void vorbis_info_clear(vorbis_info *vi){
-  _vorbis_info_free(vi);
+  if(vi->book_scratch && !vi->book_scratch_lent)_ogg_free(vi->book_scratch);
+  _heap_free(&vi->info_heap);
+  _heap_free(&vi->book_heap);
   memset(vi,0,sizeof(*vi));
 }
 
 void vorbis_info_clear_retain(vorbis_info *vi){
+  vorbis_info_heap info_heap=vi->info_heap;
+  vorbis_info_heap book_heap=vi->book_heap;
   long hint=vi->book_scratch_hint;
-  _vorbis_info_free(vi);
+  if(vi->book_scratch && !vi->book_scratch_lent)_ogg_free(vi->book_scratch);
+  _heap_clear_retain(&info_heap);
+  _heap_clear_retain(&book_heap);
   memset(vi,0,sizeof(*vi));
+  vi->info_heap=info_heap;
+  vi->book_heap=book_heap;
   vi->book_scratch_hint=hint;
 }
 
@@ -231,7 +304,7 @@ static int _vorbis_unpack_books(vorbis_info *vi,oggpack_buffer *opb){
   /* codebooks */
   ci->books=oggpack_read(opb,8)+1;
   if(ci->books<=0)goto err_out;
-  ci->book_param=(codebook *)_ogg_codebook_calloc(ci->books,sizeof(*ci->book_param));
+  ci->book_param=(codebook *)_vorbis_book_calloc(vi,ci->books,sizeof(*ci->book_param));
   if(!ci->book_param)goto err_out;
   for(i=0;i<ci->books;i++){
     if(vorbis_book_unpack(opb,ci->book_param+i,vi))goto err_out;
@@ -241,15 +314,14 @@ static int _vorbis_unpack_books(vorbis_info *vi,oggpack_buffer *opb){
   /* Each section below reads its count into a local, validates it against
      VI_SETUP_MAX (the old fixed-array size; the 6-bit read +1 can't exceed
      it, but don't trust the bit width alone), allocates the section's
-     table(s) zeroed, and only then publishes the count. vorbis_info_clear
-     iterates the counts and indexes both the type and param tables, so both
-     must exist before the count is nonzero. */
+     table(s) zeroed, and only then publishes the count, so a nonzero count
+     always has its type and param tables. */
 
   /* time backend settings */
   {
     int n=oggpack_read(opb,6)+1;
     if(n<1 || n>VI_SETUP_MAX)goto err_out;
-    ci->time_type=(int *)_ogg_calloc(n,sizeof(*ci->time_type));
+    ci->time_type=(int *)_vorbis_info_calloc(vi,n,sizeof(*ci->time_type));
     if(!ci->time_type)goto err_out;
     ci->times=n;
   }
@@ -265,9 +337,9 @@ static int _vorbis_unpack_books(vorbis_info *vi,oggpack_buffer *opb){
   {
     int n=oggpack_read(opb,6)+1;
     if(n<1 || n>VI_SETUP_MAX)goto err_out;
-    ci->floor_type=(int *)_ogg_calloc(n,sizeof(*ci->floor_type));
+    ci->floor_type=(int *)_vorbis_info_calloc(vi,n,sizeof(*ci->floor_type));
     ci->floor_param=(vorbis_info_floor **)
-      _ogg_calloc(n,sizeof(*ci->floor_param));
+      _vorbis_info_calloc(vi,n,sizeof(*ci->floor_param));
     if(!ci->floor_type || !ci->floor_param)goto err_out;
     ci->floors=n;
   }
@@ -282,9 +354,9 @@ static int _vorbis_unpack_books(vorbis_info *vi,oggpack_buffer *opb){
   {
     int n=oggpack_read(opb,6)+1;
     if(n<1 || n>VI_SETUP_MAX)goto err_out;
-    ci->residue_type=(int *)_ogg_calloc(n,sizeof(*ci->residue_type));
+    ci->residue_type=(int *)_vorbis_info_calloc(vi,n,sizeof(*ci->residue_type));
     ci->residue_param=(vorbis_info_residue **)
-      _ogg_calloc(n,sizeof(*ci->residue_param));
+      _vorbis_info_calloc(vi,n,sizeof(*ci->residue_param));
     if(!ci->residue_type || !ci->residue_param)goto err_out;
     ci->residues=n;
   }
@@ -299,9 +371,9 @@ static int _vorbis_unpack_books(vorbis_info *vi,oggpack_buffer *opb){
   {
     int n=oggpack_read(opb,6)+1;
     if(n<1 || n>VI_SETUP_MAX)goto err_out;
-    ci->map_type=(int *)_ogg_calloc(n,sizeof(*ci->map_type));
+    ci->map_type=(int *)_vorbis_info_calloc(vi,n,sizeof(*ci->map_type));
     ci->map_param=(vorbis_info_mapping **)
-      _ogg_calloc(n,sizeof(*ci->map_param));
+      _vorbis_info_calloc(vi,n,sizeof(*ci->map_param));
     if(!ci->map_type || !ci->map_param)goto err_out;
     ci->maps=n;
   }
@@ -317,12 +389,13 @@ static int _vorbis_unpack_books(vorbis_info *vi,oggpack_buffer *opb){
     int n=oggpack_read(opb,6)+1;
     if(n<1 || n>VI_SETUP_MAX)goto err_out;
     ci->mode_param=(vorbis_info_mode **)
-      _ogg_calloc(n,sizeof(*ci->mode_param));
+      _vorbis_info_calloc(vi,n,sizeof(*ci->mode_param));
     if(!ci->mode_param)goto err_out;
     ci->modes=n;
   }
   for(i=0;i<ci->modes;i++){
-    ci->mode_param[i]=(vorbis_info_mode *)_ogg_calloc(1,sizeof(*ci->mode_param[i]));
+    ci->mode_param[i]=(vorbis_info_mode *)
+      _vorbis_info_calloc(vi,1,sizeof(*ci->mode_param[i]));
     if(!ci->mode_param[i])goto err_out;
     ci->mode_param[i]->blockflag=oggpack_read(opb,1);
     ci->mode_param[i]->windowtype=oggpack_read(opb,16);

@@ -125,31 +125,12 @@ static inline void* _vorbis_codebook_malloc(size_t size) {
 #endif
 }
 
-static inline void* _vorbis_codebook_calloc(size_t count, size_t size) {
-#if defined(CONFIG_MICRO_VORBIS_CODEBOOK_PREFER_INTERNAL)
-    return heap_caps_calloc_prefer(count, size, 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT,
-                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-#elif defined(CONFIG_MICRO_VORBIS_CODEBOOK_PREFER_PSRAM)
-    return heap_caps_calloc_prefer(count, size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
-                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-#elif defined(CONFIG_MICRO_VORBIS_CODEBOOK_PSRAM_ONLY)
-    return heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-#elif defined(CONFIG_MICRO_VORBIS_CODEBOOK_INTERNAL_ONLY)
-    return heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-#else
-    /* Default: prefer internal RAM */
-    return heap_caps_calloc_prefer(count, size, 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT,
-                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-#endif
-}
-
 /* Redefine _ogg_* macros to use our PSRAM-aware functions */
 #define _ogg_malloc _vorbis_malloc
 #define _ogg_calloc _vorbis_calloc
 #define _ogg_realloc _vorbis_realloc
 #define _ogg_free _vorbis_free
 #define _ogg_codebook_malloc _vorbis_codebook_malloc
-#define _ogg_codebook_calloc _vorbis_codebook_calloc
 
 #elif defined(MICRO_VORBIS_TEST_ALLOC_HOOKS)
 /* Host unit tests: route Tremor's allocations through functions the test binary

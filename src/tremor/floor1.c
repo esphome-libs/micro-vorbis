@@ -44,28 +44,17 @@ static const int floor1_quant_q[4]={256,128,86,64};
 /***********************************************/
 
 static void floor1_free_info(vorbis_info_floor *i){
-  vorbis_info_floor1 *info=(vorbis_info_floor1 *)i;
-  if(info){
-    /* the struct is calloc'd, so these are NULL until floor1_unpack
-       allocates them; safe on partially-initialized structs */
-    _ogg_free(info->partitionclass);
-    _ogg_free(info->class_dim);
-    _ogg_free(info->class_subs);
-    _ogg_free(info->class_book);
-    _ogg_free(info->class_subbook);
-    _ogg_free(info->postlist);
-    _ogg_free(info->forward_index);
-    _ogg_free(info->hineighbor);
-    _ogg_free(info->loneighbor);
-    memset(info,0,sizeof(*info));
-    _ogg_free(info);
-  }
+  /* microVorbis: the info struct and its arrays live in the vorbis_info's
+     setup heap (_vorbis_info_alloc), released with it by vorbis_info_clear /
+     vorbis_info_clear_retain. Nothing to free here; the slot is kept so the
+     vtable matches upstream. */
+  (void)i;
 }
 
 static void floor1_free_look(vorbis_look_floor *i){
   /* microVorbis: floor1_look() is now an identity function returning the
      vorbis_info_floor1 pointer - there is no separate look allocation to
-     free. The info struct itself is freed by floor1_free_info. */
+     free. The info struct itself lives in the vorbis_info's setup heap. */
   (void)i;
 }
 
@@ -86,14 +75,14 @@ static vorbis_info_floor *floor1_unpack (vorbis_info *vi,oggpack_buffer *opb){
   codec_setup_info     *ci=(codec_setup_info *)vi->codec_setup;
   int j,k,count=0,maxclass=-1,rangebits;
 
-  vorbis_info_floor1 *info=(vorbis_info_floor1 *)_ogg_calloc(1,sizeof(*info));
+  vorbis_info_floor1 *info=(vorbis_info_floor1 *)_vorbis_info_calloc(vi,1,sizeof(*info));
   if(!info)goto err_out;
   /* read partitions */
   info->partitions=oggpack_read(opb,5); /* only 0 to 31 legal */
   if(info->partitions<0)goto err_out;
   if(info->partitions){
     info->partitionclass=(int *)
-      _ogg_malloc(info->partitions*sizeof(*info->partitionclass));
+      _vorbis_info_alloc(vi,info->partitions*(long)sizeof(*info->partitionclass));
     if(!info->partitionclass)goto err_out;
   }
   for(j=0;j<info->partitions;j++){
@@ -105,13 +94,13 @@ static vorbis_info_floor *floor1_unpack (vorbis_info *vi,oggpack_buffer *opb){
   /* read partition classes; the class arrays stay NULL when partitions==0
      (maxclass==-1) and are then never indexed on any path */
   if(maxclass>=0){
-    info->class_dim=(int *)_ogg_malloc((maxclass+1)*sizeof(*info->class_dim));
-    info->class_subs=(int *)_ogg_malloc((maxclass+1)*sizeof(*info->class_subs));
+    info->class_dim=(int *)_vorbis_info_alloc(vi,(maxclass+1)*(long)sizeof(*info->class_dim));
+    info->class_subs=(int *)_vorbis_info_alloc(vi,(maxclass+1)*(long)sizeof(*info->class_subs));
     /* class_book is read below even when unwritten (class_subs==0), and
        class_subbook rows are only partially written; zero-fill both */
-    info->class_book=(int *)_ogg_calloc(maxclass+1,sizeof(*info->class_book));
+    info->class_book=(int *)_vorbis_info_calloc(vi,maxclass+1,sizeof(*info->class_book));
     info->class_subbook=(int *)
-      _ogg_calloc((maxclass+1)*8,sizeof(*info->class_subbook));
+      _vorbis_info_calloc(vi,(maxclass+1)*8,sizeof(*info->class_subbook));
     if(!info->class_dim || !info->class_subs ||
        !info->class_book || !info->class_subbook)goto err_out;
   }
@@ -141,7 +130,7 @@ static vorbis_info_floor *floor1_unpack (vorbis_info *vi,oggpack_buffer *opb){
     count+=info->class_dim[info->partitionclass[j]];
     if(count>VIF_POSIT)goto err_out;
   }
-  info->postlist=(int *)_ogg_malloc((count+2)*sizeof(*info->postlist));
+  info->postlist=(int *)_vorbis_info_alloc(vi,(count+2)*(long)sizeof(*info->postlist));
   if(!info->postlist)goto err_out;
 
   for(k=0;k<count;k++){
@@ -173,7 +162,7 @@ static vorbis_info_floor *floor1_unpack (vorbis_info *vi,oggpack_buffer *opb){
        re-sorting. */
     info->posts=count+2;
     info->forward_index=(unsigned char *)
-      _ogg_malloc(info->posts*sizeof(*info->forward_index));
+      _vorbis_info_alloc(vi,info->posts*(long)sizeof(*info->forward_index));
     if(!info->forward_index)goto err_out;
     for(j=0;j<info->posts;j++)
       info->forward_index[j]=(unsigned char)(sortpointer[j]-info->postlist);
@@ -183,9 +172,9 @@ static vorbis_info_floor *floor1_unpack (vorbis_info *vi,oggpack_buffer *opb){
      (that would push the neighbors outward) */
   if(count){
     info->hineighbor=(unsigned char *)
-      _ogg_malloc(count*sizeof(*info->hineighbor));
+      _vorbis_info_alloc(vi,count*(long)sizeof(*info->hineighbor));
     info->loneighbor=(unsigned char *)
-      _ogg_malloc(count*sizeof(*info->loneighbor));
+      _vorbis_info_alloc(vi,count*(long)sizeof(*info->loneighbor));
     if(!info->hineighbor || !info->loneighbor)goto err_out;
   }
   for(j=0;j<count;j++){
@@ -212,7 +201,6 @@ static vorbis_info_floor *floor1_unpack (vorbis_info *vi,oggpack_buffer *opb){
   return(info);
 
  err_out:
-  floor1_free_info(info);
   return(NULL);
 }
 

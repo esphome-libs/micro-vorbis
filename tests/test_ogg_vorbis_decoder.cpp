@@ -52,15 +52,21 @@ static long g_tremor_live = 0;  // Allocations not yet freed
 // Allocations made since count_tremor_allocs() started its window and not yet freed
 static std::unordered_set<void*> g_tremor_window;
 static size_t g_tremor_window_freed = 0;  // Window allocations freed inside the window
-// When nonzero, the allocation this many calls from now fails (1 = the next one), and
-// so does every one after it until g_tremor_failing is cleared
+// When nonzero, the allocation this many calls from now fails (1 = the next one). With
+// g_tremor_fail_one_only clear, so does every one after it until g_tremor_failing is
+// cleared (memory ran out); with it set, only that one fails (one request too large
+// for a fragmented heap).
 static long g_tremor_fail_in = 0;
+static bool g_tremor_fail_one_only = false;
 static bool g_tremor_failing = false;
 
 static bool tremor_alloc_fails() {
     if (g_tremor_fail_in > 0) {
         g_tremor_fail_in--;
         if (g_tremor_fail_in == 0) {
+            if (g_tremor_fail_one_only) {
+                return true;
+            }
             g_tremor_failing = true;
         }
     }
@@ -505,63 +511,69 @@ static TremorAllocs count_tremor_allocs(OggVorbisDecoder& dec, const char* file,
 }
 
 static bool test_reset_arena_allocations() {
-    // Tremor allocates the same way every time it decodes a given file, so the counts
-    // show what reset() kept:
-    // - The block and DSP arenas: a stream that fits both kept arenas leaves exactly two
-    //   fewer persistent allocations than on a fresh decoder, and a stream that outgrows
-    //   both leaves the same number.
-    // - The codebook scratch: unpacking a stream's codebooks borrows the kept DSP arena
-    //   when it is big enough, and otherwise allocates the scratch once, at the size kept
-    //   from earlier streams. Either way it is the only transient allocation.
-    // The files are in order of increasing block and DSP arena size.
+    // reset() keeps every reusable Tremor allocation: the block and DSP arenas, the
+    // setup and codebook heaps, and the codebook scratch size. Each grows only when a
+    // stream needs more, so once a decoder has seen a set of streams, decoding any of
+    // them again allocates nothing that outlives the decode. Its codebooks are unpacked
+    // in the kept DSP arena when that is big enough, so then nothing is allocated at all.
     const char* const files[] = {"mono_44100.ogg", "stereo_44100.ogg", "surround51_48000.ogg",
-                                 "surround71_48000.ogg"};
+                                 "surround71_48000.ogg", "stereo_8000.ogg"};
     const size_t n = sizeof(files) / sizeof(files[0]);
     bool ok = false;
 
-    TremorAllocs fresh[n];
-    for (size_t i = 0; i < n; i++) {
+    // A fresh decoder allocates what each stream needs to keep, plus the scratch
+    for (const char* file : files) {
         OggVorbisDecoder dec;
-        fresh[i] = count_tremor_allocs(dec, files[i], ok);
+        const TremorAllocs fresh = count_tremor_allocs(dec, file, ok);
         CHECK(ok);
-        CHECK(fresh[i].transient >= 1);
+        CHECK(fresh.persistent >= 4);
+        CHECK(fresh.transient >= 1);
     }
 
     const long live_before = g_tremor_live;
     {
         OggVorbisDecoder dec;
-        // Growing: each stream outgrows both arenas, so reset() kept nothing it can use
-        for (size_t i = 0; i < n; i++) {
-            dec.reset();
-            CHECK_EQ(count_tremor_allocs(dec, files[i], ok).persistent, fresh[i].persistent);
-            CHECK(ok);
+        // Two rounds let every kept allocation reach the size the largest stream needs
+        // (a heap that outgrew its chunk is merged into one chunk on the next reset())
+        for (int round = 0; round < 2; round++) {
+            for (const char* file : files) {
+                dec.reset();
+                count_tremor_allocs(dec, file, ok);
+                CHECK(ok);
+            }
         }
-        // Same size or shrinking: every stream fits the 7.1 arenas, so neither is
-        // allocated, and every stream's codebook scratch fits the kept DSP arena
+        // Every stream now fits what is kept, and every stream's codebook scratch fits
+        // the kept DSP arena
         for (size_t i = n; i-- > 0;) {
             dec.reset();
             const TremorAllocs warm = count_tremor_allocs(dec, files[i], ok);
             CHECK(ok);
-            CHECK_EQ(warm.persistent, fresh[i].persistent - 2);
+            CHECK_EQ(warm.persistent, 0);
             CHECK_EQ(warm.transient, 0);
         }
-        // After reset() only the two kept arenas remain
+        // After reset() only the kept allocations remain: the block and DSP arenas and
+        // one chunk each for the setup and codebook heaps
         dec.reset();
-        CHECK_EQ(g_tremor_live, live_before + 2);
+        CHECK_EQ(g_tremor_live, live_before + 4);
     }
-    // Destroying the decoder frees everything Tremor allocated, the kept arenas included
+    // Destroying the decoder frees everything Tremor allocated, the kept buffers included
     CHECK_EQ(g_tremor_live, live_before);
 
     // stereo_8000.ogg's codebooks need more scratch than its DSP arena holds, so a
-    // repeated decode falls back to one heap scratch, allocated once at the kept size
+    // repeated decode falls back to one heap scratch, allocated once at the kept size.
+    // (Its second decode still merges the setup heaps; the third allocates nothing
+    // else.)
     {
         OggVorbisDecoder dec;
-        const TremorAllocs first = count_tremor_allocs(dec, "stereo_8000.ogg", ok);
-        CHECK(ok);
+        for (int round = 0; round < 2; round++) {
+            dec.reset();
+            count_tremor_allocs(dec, "stereo_8000.ogg", ok);
+            CHECK(ok);
+        }
         dec.reset();
         const TremorAllocs warm = count_tremor_allocs(dec, "stereo_8000.ogg", ok);
         CHECK(ok);
-        CHECK_EQ(warm.persistent, first.persistent - 2);
+        CHECK_EQ(warm.persistent, 0);
         CHECK_EQ(warm.transient, 1);
     }
     CHECK_EQ(g_tremor_live, live_before);
@@ -652,12 +664,14 @@ static bool test_reset_after_failure_releases() {
 }
 
 static bool test_allocation_failure_sweep() {
-    // Fail every Tremor allocation from the k-th on, for every k a stream reaches. The
-    // decode must either fail cleanly or, where a kept buffer or a fallback absorbed
-    // the failure, decode bit-exact. After a failure reset() must free everything, and
-    // the decoder must then decode bit-exact again. Covered on a fresh decoder (nothing
-    // kept) and on one warmed by stereo_8000.ogg, whose kept arenas the stream outgrows
-    // and whose DSP arena is too small to lend as codebook scratch.
+    // For every k a stream reaches, fail Tremor's k-th allocation, either alone (one
+    // request too large for a fragmented heap) or with every one after it (memory ran
+    // out). The decode must either fail cleanly or, where a kept buffer or a fallback
+    // absorbed the failure, decode bit-exact. After a failure reset() must free
+    // everything, and the decoder must then decode bit-exact again. Covered on a fresh
+    // decoder (nothing kept) and on one warmed by stereo_8000.ogg, whose kept arenas the
+    // stream outgrows, whose DSP arena is too small to lend as codebook scratch, and
+    // whose setup heaps overflowed, so the stream first allocates their merged chunks.
     const char* const file = "stereo_44100.ogg";
     const DecodeOutput ref = reference_decode(file);
     CHECK(!ref.errored);
@@ -671,29 +685,42 @@ static bool test_allocation_failure_sweep() {
     }
 
     const long live_before = g_tremor_live;
-    for (int warm = 0; warm < 2; warm++) {
-        for (size_t k = 1; k <= total; k++) {
-            OggVorbisDecoder dec;
-            if (warm) {
-                CHECK(!decode_file(dec, "stereo_8000.ogg").errored);
-                dec.reset();
-            }
-            g_tremor_fail_in = static_cast<long>(k);
-            const DecodeOutput out = decode_file(dec, file);
-            g_tremor_fail_in = 0;
-            g_tremor_failing = false;
-            if (out.errored) {
-                dec.reset();
-                if (g_tremor_live != live_before) {
-                    std::printf("    warm %d, failing from allocation %zu: %ld allocations kept\n",
-                                warm, k, g_tremor_live - live_before);
-                    return false;
+    for (int one_only = 0; one_only < 2; one_only++) {
+        for (int warm = 0; warm < 2; warm++) {
+            for (size_t k = 1; k <= total; k++) {
+                OggVorbisDecoder dec;
+                if (warm) {
+                    CHECK(!decode_file(dec, "stereo_8000.ogg").errored);
+                    dec.reset();
                 }
-            } else {
-                CHECK(outputs_equal(ref, out));
-                dec.reset();
+                g_tremor_fail_in = static_cast<long>(k);
+                g_tremor_fail_one_only = one_only != 0;
+                const DecodeOutput out = decode_file(dec, file);
+                g_tremor_fail_in = 0;
+                g_tremor_fail_one_only = false;
+                g_tremor_failing = false;
+                if (out.errored) {
+                    // The warmed stream's first two allocations are its merged setup
+                    // chunk (codec_setup) and merged codebook chunk (book_param). When
+                    // either alone fails, the heap falls back to separate blocks and
+                    // the stream still decodes.
+                    if (one_only && warm && k <= 2) {
+                        std::printf("    merged chunk %zu failed alone: decode failed\n", k);
+                        return false;
+                    }
+                    dec.reset();
+                    if (g_tremor_live != live_before) {
+                        std::printf("    one_only %d, warm %d, failing at allocation %zu: "
+                                    "%ld allocations kept\n",
+                                    one_only, warm, k, g_tremor_live - live_before);
+                        return false;
+                    }
+                } else {
+                    CHECK(outputs_equal(ref, out));
+                    dec.reset();
+                }
+                CHECK(outputs_equal(ref, decode_file(dec, file)));
             }
-            CHECK(outputs_equal(ref, decode_file(dec, file)));
         }
     }
     CHECK_EQ(g_tremor_live, live_before);
