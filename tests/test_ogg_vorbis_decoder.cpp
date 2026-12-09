@@ -516,9 +516,9 @@ static bool test_reset_arena_allocations() {
     bool ok = false;
 
     // A fresh decoder allocates what each stream needs to keep, plus the scratch
-    for (size_t i = 0; i < n; i++) {
+    for (const char* file : files) {
         OggVorbisDecoder dec;
-        const TremorAllocs fresh = count_tremor_allocs(dec, files[i], ok);
+        const TremorAllocs fresh = count_tremor_allocs(dec, file, ok);
         CHECK(ok);
         CHECK(fresh.persistent >= 4);
         CHECK(fresh.transient >= 1);
@@ -530,9 +530,9 @@ static bool test_reset_arena_allocations() {
         // Two rounds let every kept allocation reach the size the largest stream needs
         // (a heap that outgrew its chunk is merged into one chunk on the next reset())
         for (int round = 0; round < 2; round++) {
-            for (size_t i = 0; i < n; i++) {
+            for (const char* file : files) {
                 dec.reset();
-                count_tremor_allocs(dec, files[i], ok);
+                count_tremor_allocs(dec, file, ok);
                 CHECK(ok);
             }
         }
