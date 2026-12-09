@@ -52,6 +52,17 @@ static long g_tremor_live = 0;  // Allocations not yet freed
 // Allocations made since count_tremor_allocs() started its window and not yet freed
 static std::unordered_set<void*> g_tremor_window;
 static size_t g_tremor_window_freed = 0;  // Window allocations freed inside the window
+// When nonzero, the allocation this many calls from now fails (1 = the next one), and
+// so does every one after it until g_tremor_failing is cleared
+static long g_tremor_fail_in = 0;
+static bool g_tremor_failing = false;
+
+static bool tremor_alloc_fails() {
+    if (g_tremor_fail_in > 0 && --g_tremor_fail_in == 0) {
+        g_tremor_failing = true;
+    }
+    return g_tremor_failing;
+}
 
 static void note_tremor_alloc(void* p) {
     g_tremor_live++;
@@ -65,6 +76,9 @@ void* micro_vorbis_test_realloc(void* ptr, size_t size);
 void micro_vorbis_test_free(void* ptr);
 
 void* micro_vorbis_test_malloc(size_t size) {
+    if (tremor_alloc_fails()) {
+        return nullptr;
+    }
     void* p = std::malloc(size);
     if (p) {
         note_tremor_alloc(p);
@@ -73,6 +87,9 @@ void* micro_vorbis_test_malloc(size_t size) {
 }
 
 void* micro_vorbis_test_calloc(size_t count, size_t size) {
+    if (tremor_alloc_fails()) {
+        return nullptr;
+    }
     void* p = std::calloc(count, size);
     if (p) {
         note_tremor_alloc(p);
@@ -81,6 +98,9 @@ void* micro_vorbis_test_calloc(size_t count, size_t size) {
 }
 
 void* micro_vorbis_test_realloc(void* ptr, size_t size) {
+    if (tremor_alloc_fails()) {
+        return nullptr;
+    }
     void* p = std::realloc(ptr, size);
     if (p && !ptr) {
         note_tremor_alloc(p);
@@ -462,7 +482,6 @@ static bool test_reset_arena_reuse() {
     return true;
 }
 
-// Tremor allocations made while decoding `file` from its first page
 // Tremor allocations made while decoding `file` from its first page: those still
 // live at the end (persistent) and those freed during the decode (transient)
 struct TremorAllocs {
@@ -527,6 +546,89 @@ static bool test_reset_arena_allocations() {
         CHECK_EQ(g_tremor_live, live_before + 2);
     }
     // Destroying the decoder frees everything Tremor allocated, the kept arenas included
+    CHECK_EQ(g_tremor_live, live_before);
+    return true;
+}
+
+// Zero the last byte of a stream's setup header (its third packet), so the whole
+// header parses (and allocates) and then fails its final framing check. Walks the Ogg
+// page lacing; returns false if the packet can't be found.
+static bool break_setup_header_end(std::vector<uint8_t>& data) {
+    size_t pos = 0;
+    int packet = 0;
+    while (pos + 27 <= data.size()) {
+        const size_t segments = data[pos + 26];
+        size_t body = pos + 27 + segments;
+        if (body > data.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < segments; i++) {
+            const uint8_t lace = data[pos + 27 + i];
+            body += lace;
+            if (lace < 255) {
+                if (packet == 2) {
+                    if (body == 0 || body > data.size()) {
+                        return false;
+                    }
+                    data[body - 1] = 0;
+                    return true;
+                }
+                packet++;
+            }
+        }
+        pos = body;
+    }
+    return false;
+}
+
+static bool test_reset_after_failure_releases() {
+    // reset() keeps Tremor's buffers only after a stream that reached audio decoding.
+    // After one that failed earlier, or any allocation failure, it frees them all, so a
+    // bad stream can't size what is kept or leave memory pinned that the next stream
+    // needs, and reset() recovers the decoder.
+    std::vector<uint8_t> bad = read_file("surround51_48000.ogg");
+    CHECK(break_setup_header_end(bad));
+    const DecodeOutput ref = reference_decode("stereo_44100.ogg");
+    CHECK(!ref.errored);
+
+    const long live_before = g_tremor_live;
+    {
+        OggVorbisDecoder dec;
+        CHECK(outputs_equal(ref, decode_file(dec, "stereo_44100.ogg")));
+        dec.reset();
+        CHECK(g_tremor_live > live_before);  // a decoded stream's buffers are kept
+
+        // A setup header that fails at its very end, after everything in it parsed
+        DecodeOutput out = decode_stream(dec, bad.data(), bad.size());
+        CHECK(out.errored);
+        CHECK(!out.header_ready);
+        dec.reset();
+        CHECK_EQ(g_tremor_live, live_before);
+        CHECK(outputs_equal(ref, decode_file(dec, "stereo_44100.ogg")));
+
+        // Running out of memory: every Tremor allocation of a stream fails
+        dec.reset();
+        CHECK(g_tremor_live > live_before);
+        g_tremor_fail_in = 1;
+        out = decode_file(dec, "stereo_44100.ogg");
+        g_tremor_fail_in = 0;
+        g_tremor_failing = false;
+        CHECK(out.errored);
+        dec.reset();
+        CHECK_EQ(g_tremor_live, live_before);
+        CHECK(outputs_equal(ref, decode_file(dec, "stereo_44100.ogg")));
+
+        // Abandoning a stream partway through its headers is not a failure: nothing
+        // kept is freed (the stream may add to what is kept)
+        dec.reset();
+        const long kept = g_tremor_live;
+        std::vector<uint8_t> partial = read_file("stereo_44100.ogg");
+        CHECK(partial.size() > 200);
+        out = decode_stream(dec, partial.data(), 200);
+        CHECK(!out.errored);
+        dec.reset();
+        CHECK(g_tremor_live >= kept);
+    }
     CHECK_EQ(g_tremor_live, live_before);
     return true;
 }
@@ -1482,6 +1584,7 @@ static const TestCase TESTS[] = {
     {"reset_reuse", test_reset_reuse},
     {"reset_arena_reuse", test_reset_arena_reuse},
     {"reset_arena_allocations", test_reset_arena_allocations},
+    {"reset_after_failure_releases", test_reset_after_failure_releases},
     {"downmix_mono_from_stereo", test_downmix_mono_from_stereo},
     {"upmix_stereo_from_mono", test_upmix_stereo_from_mono},
     {"downmix_stereo_from_multichannel", test_downmix_stereo_from_multichannel},

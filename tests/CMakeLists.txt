@@ -87,6 +87,7 @@ set(DECODER_TESTS
     reset_reuse
     reset_arena_reuse
     reset_arena_allocations
+    reset_after_failure_releases
     downmix_mono_from_stereo
     upmix_stereo_from_mono
     downmix_stereo_from_multichannel

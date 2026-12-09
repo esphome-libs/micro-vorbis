@@ -324,18 +324,27 @@ OggVorbisDecoder::~OggVorbisDecoder() {
 void OggVorbisDecoder::reset() {
     // Clear Tremor decode state but keep the block and DSP arena allocations: the next
     // stream's vorbis_block_init()/vorbis_synthesis_init_ex() reuse them when they are
-    // large enough and replace them otherwise. The arenas are retained even when their
-    // stream never finished initializing. vorbis_info's setup structs and codebook
-    // tables are freed, since they are rebuilt from the next stream's setup header;
-    // it keeps the codebook scratch size so the next stream allocates that once. The
+    // large enough and replace them otherwise. vorbis_info's setup structs and codebook
+    // tables are freed, since they are rebuilt from the next stream's setup header; it
+    // keeps the codebook scratch size so the next stream allocates that once. The
     // demuxer and its buffer are kept as well (reset below).
+    //
+    // After a failed stream (see release_on_reset_) everything Tremor holds is freed
+    // instead, so the next stream starts from a fresh decoder's memory.
     if (this->tremor_) {
-        vorbis_block_clear_retain(&this->tremor_->vb);
-        vorbis_dsp_clear_retain(&this->tremor_->vd);
-        vorbis_info_clear_retain(&this->tremor_->vi);
+        if (this->release_on_reset_) {
+            vorbis_block_clear(&this->tremor_->vb);
+            vorbis_dsp_clear(&this->tremor_->vd);
+            vorbis_info_clear(&this->tremor_->vi);
+        } else {
+            vorbis_block_clear_retain(&this->tremor_->vb);
+            vorbis_dsp_clear_retain(&this->tremor_->vd);
+            vorbis_info_clear_retain(&this->tremor_->vi);
+        }
         this->tremor_->block_initialized = false;
         this->tremor_->dsp_initialized = false;
     }
+    this->release_on_reset_ = false;
 
     if (this->ogg_demuxer_) {
         this->ogg_demuxer_->reset();
@@ -358,6 +367,24 @@ void OggVorbisDecoder::reset() {
 OggVorbisResult OggVorbisDecoder::decode(const uint8_t* input, size_t input_len, uint8_t* output,
                                          size_t output_size_bytes, size_t& bytes_consumed,
                                          size_t& bytes_written) {
+    const OggVorbisResult result = this->decode_internal(
+        input, input_len, output, output_size_bytes, bytes_consumed, bytes_written);
+    // Only a stream that reached audio decoding may size what reset() keeps. One that
+    // failed before then may have been sized by a crafted header (a setup that parses
+    // most of the way can ask for megabytes), and after an allocation failure the kept
+    // buffers may hold memory the next stream needs. Either way reset() frees
+    // everything, so it always recovers.
+    if (result == OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED ||
+        (result < 0 && result != OGG_VORBIS_DECODER_ERROR_OUTPUT_BUFFER_TOO_SMALL &&
+         this->state_ != STATE_DECODING)) {
+        this->release_on_reset_ = true;
+    }
+    return result;
+}
+
+OggVorbisResult OggVorbisDecoder::decode_internal(const uint8_t* input, size_t input_len,
+                                                  uint8_t* output, size_t output_size_bytes,
+                                                  size_t& bytes_consumed, size_t& bytes_written) {
     // Initialize output parameters before any early returns
     bytes_consumed = 0;
     bytes_written = 0;

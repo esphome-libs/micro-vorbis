@@ -83,9 +83,11 @@ typedef struct vorbis_info{
   /* microVorbis: scratch buffer vorbis_book_unpack builds each codebook in
      (its lengthlist, quantized values and decode-tree work array). It grows
      when a book needs more and is freed once the setup header's codebooks
-     are unpacked. book_scratch_hint is the largest size it reached; it
-     survives vorbis_info_clear_retain, so the next stream allocates the
-     scratch once at that size instead of growing it book by book. */
+     are unpacked. book_scratch_hint is the largest size it reached in a
+     setup header whose codebooks all unpacked; it survives
+     vorbis_info_clear_retain (vorbis_info_clear drops it), so the next
+     stream allocates the scratch once at that size instead of growing it
+     book by book. */
   void *book_scratch;
   long  book_scratch_size;
   long  book_scratch_hint;

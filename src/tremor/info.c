@@ -178,7 +178,7 @@ static int _vorbis_unpack_info(vorbis_info *vi,oggpack_buffer *opb){
 
   return(0);
  err_out:
-  vorbis_info_clear_retain(vi);
+  vorbis_info_clear(vi);
   return(OV_EBADHEADER);
 }
 
@@ -327,7 +327,7 @@ static int _vorbis_unpack_books(vorbis_info *vi,oggpack_buffer *opb){
 
   return(0);
  err_out:
-  vorbis_info_clear_retain(vi);
+  vorbis_info_clear(vi);
   return(OV_EBADHEADER);
 }
 
