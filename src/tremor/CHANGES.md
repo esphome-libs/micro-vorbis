@@ -114,7 +114,8 @@ the stack, overflow, or hang. The fork adds these checks (some port libvorbis
 commits `28965ede` and `a629068d`):
 
 - **No setup-path `alloca`**: the transient `lengthlist` (`entries` is a
-  24-bit field, up to 16 MB), the maptype-1 quantized values (`quantvals` can
+  24-bit field, under 8 MB once `dim >= 1` and the `_ilog(dim)+_ilog(entries)
+  <= 24` check apply), the maptype-1 quantized values (`quantvals` can
   reach `2^23`), and `_make_decode_table`'s `work` array (`used_entries*2-2`
   words, over 64 MB for a crafted book; about 64 KB at 8K used entries) live
   in one scratch buffer, `vorbis_info::book_scratch`, laid out in that order

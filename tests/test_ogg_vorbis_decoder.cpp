@@ -648,6 +648,55 @@ static bool test_reset_after_failure_releases() {
     return true;
 }
 
+static bool test_allocation_failure_sweep() {
+    // Fail every Tremor allocation from the k-th on, for every k a stream reaches. The
+    // decode must either fail cleanly or, where a kept buffer or a fallback absorbed
+    // the failure, decode bit-exact. After a failure reset() must free everything, and
+    // the decoder must then decode bit-exact again. Covered on a fresh decoder (nothing
+    // kept) and on one warmed by stereo_8000.ogg, whose kept arenas the stream outgrows
+    // and whose DSP arena is too small to lend as codebook scratch.
+    const char* const file = "stereo_44100.ogg";
+    const DecodeOutput ref = reference_decode(file);
+    CHECK(!ref.errored);
+    bool ok = false;
+    size_t total = 0;
+    {
+        OggVorbisDecoder dec;
+        const TremorAllocs counts = count_tremor_allocs(dec, file, ok);
+        CHECK(ok);
+        total = counts.persistent + counts.transient;
+    }
+
+    const long live_before = g_tremor_live;
+    for (int warm = 0; warm < 2; warm++) {
+        for (size_t k = 1; k <= total; k++) {
+            OggVorbisDecoder dec;
+            if (warm) {
+                CHECK(!decode_file(dec, "stereo_8000.ogg").errored);
+                dec.reset();
+            }
+            g_tremor_fail_in = static_cast<long>(k);
+            const DecodeOutput out = decode_file(dec, file);
+            g_tremor_fail_in = 0;
+            g_tremor_failing = false;
+            if (out.errored) {
+                dec.reset();
+                if (g_tremor_live != live_before) {
+                    std::printf("    warm %d, failing from allocation %zu: %ld allocations kept\n",
+                                warm, k, g_tremor_live - live_before);
+                    return false;
+                }
+            } else {
+                CHECK(outputs_equal(ref, out));
+                dec.reset();
+            }
+            CHECK(outputs_equal(ref, decode_file(dec, file)));
+        }
+    }
+    CHECK_EQ(g_tremor_live, live_before);
+    return true;
+}
+
 static bool test_downmix_mono_from_stereo() {
     DecodeOutput ref = reference_decode("stereo_44100.ogg");
     CHECK(!ref.errored);
@@ -1600,6 +1649,7 @@ static const TestCase TESTS[] = {
     {"reset_arena_reuse", test_reset_arena_reuse},
     {"reset_arena_allocations", test_reset_arena_allocations},
     {"reset_after_failure_releases", test_reset_after_failure_releases},
+    {"allocation_failure_sweep", test_allocation_failure_sweep},
     {"downmix_mono_from_stereo", test_downmix_mono_from_stereo},
     {"upmix_stereo_from_mono", test_upmix_stereo_from_mono},
     {"downmix_stereo_from_multichannel", test_downmix_stereo_from_multichannel},

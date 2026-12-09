@@ -110,7 +110,7 @@ Three related decoder-slimming changes:
 
 The lowmem branch trusts the bitstream in places where a crafted setup packet can smash the stack, overflow, or hang, which would be fatal on a 4-8 KB embedded task stack. The fork (in part porting upstream libvorbis fixes from May 2026):
 
-- Eliminates all setup-path `alloca`s in `vorbis_book_unpack` (the transient `lengthlist` can reach 16 MB from a 24-bit entries field) in favor of one checked heap scratch buffer per setup header (`vorbis_info::book_scratch`), grown when a book needs more and freed after the codebooks are unpacked
+- Eliminates all setup-path `alloca`s in `vorbis_book_unpack` (the transient `lengthlist` can reach nearly 8 MB from a 24-bit entries field) in favor of one checked heap scratch buffer per setup header (`vorbis_info::book_scratch`), grown when a book needs more and freed after the codebooks are unpacked
 - Replaces the decode-path `alloca(4*dim)` vector scratch (up to 256 KB from a crafted `dim`) with a fixed 32-value stack buffer plus checked heap fallback; real encoders emit `dim <= 8`
 - NULL-checks every codebook allocation and fails through `vorbis_book_clear`/the header-error path, since a hostile header can legally demand multi-megabyte tables that fail to allocate on embedded targets
 - Validates the bitstream up front: `dim < 1` rejected, ordered-codebook length/count plausibility checks, `_make_words` bounds-checked against its work-buffer size, `_book_maptype1_quantvals` saturated against overflow-driven hangs, and floor 0 setup fields range-checked
