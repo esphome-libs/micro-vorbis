@@ -557,6 +557,12 @@ OggVorbisResult OggVorbisDecoder::decode_internal(const uint8_t* input, size_t i
         case micro_ogg::OGG_ALLOCATION_FAILED:
             error_msg = "Memory allocation failed";
             break;
+        case micro_ogg::OGG_INVALID_MODE_SWITCH:
+            error_msg = "Switched between packet and data reads mid-packet";
+            break;
+        case micro_ogg::OGG_INVALID_INPUT:
+            error_msg = "Null input pointer with non-zero length";
+            break;
         default:
             break;
     }
