@@ -159,7 +159,10 @@ commits `28965ede` and `a629068d`):
   the `q_min` and `q_del` dequantization shifts once per
   `vorbis_book_decodev*` call, and the maptype-2 / `dec_type 2` path rejects
   `q_pack * dim > 32` at unpack (it would produce out-of-range shifts in
-  `decpack`).
+  `decpack`). A `q_min` or `q_del` of exactly 0.0 is exempt: its zero
+  mantissa unpacks with exponent `-9999`, but the value is 0 at any scale, so
+  its shift is taken as 0. Upstream performs that shift (thousands of places;
+  undefined, but 0 in practice).
 - **`dec_type 3` index bound**: `decode_map_apply` rejects
   `entry >= used_entries` before using the entry as an index into the packed
   `q_val` array. Types 1 and 2 use the entry as packed bits, not an index.
@@ -537,6 +540,9 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   `decode_map_ctx_init` rejects `|shift| >= 32` for both once per
   `vorbis_book_decodev*` call and the helper returns `-1`, which every caller
   (`floor0_inverse1`, `_01inverse`, `_02inverse`) treats as a packet error.
+  A zero `q_min` or `q_del` (zero mantissa, exponent `-9999`) gets a shift of
+  0 rather than the check, so a book with a lookup minimum or delta of 0.0
+  decodes instead of being refused.
 - **Truncated id header** (`info.c`): `_vorbis_unpack_info` reads the two
   blocksize exponents into locals and rejects a negative value (the
   `oggpack_read` end-of-packet sentinel) before shifting, instead of

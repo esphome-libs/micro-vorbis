@@ -1208,6 +1208,34 @@ static bool test_out_of_range_mode_rejected() {
     return true;
 }
 
+static bool test_zero_lookup_values() {
+    // Codebook lookup minimum or delta of exactly 0.0 (a zero-mantissa Vorbis
+    // float, which Tremor unpacks with a -9999 exponent). The value is 0 at any
+    // scale, so the book must decode, not be refused as an out-of-range shift.
+    // Each pair, crafted by craft_zero_lookup.py, decodes the same residue
+    // values through a book whose minimum and delta are both nonzero.
+    const char* pairs[][2] = {
+        {"zero_min_lookup.ogg", "zero_min_lookup_ref.ogg"},
+        {"zero_delta_lookup.ogg", "zero_delta_lookup_ref.ogg"},
+    };
+    for (const auto& pair : pairs) {
+        DecodeOutput out = reference_decode(pair[0]);
+        DecodeOutput ref = reference_decode(pair[1]);
+        CHECK(!out.errored);
+        CHECK(!ref.errored);
+        CHECK(out.eos);
+        CHECK(!out.pcm.empty());
+        // A refused book decodes its residue to 0: silence
+        int peak = 0;
+        for (int16_t s : ref.pcm) {
+            peak = std::max(peak, std::abs(static_cast<int>(s)));
+        }
+        CHECK(peak > 1000);
+        CHECK(outputs_equal(out, ref));
+    }
+    return true;
+}
+
 // ============================================================================
 // Partial output
 // ============================================================================
@@ -1691,6 +1719,7 @@ static const TestCase TESTS[] = {
     {"crc_validation", test_crc_validation},
     {"corrupt_audio_packet_survives", test_corrupt_audio_packet_survives},
     {"out_of_range_mode_rejected", test_out_of_range_mode_rejected},
+    {"zero_lookup_values", test_zero_lookup_values},
     {"partial_output_native", test_partial_output_native},
     {"partial_output_varying_buffer", test_partial_output_varying_buffer},
     {"partial_output_downmix_selection", test_partial_output_downmix_selection},
