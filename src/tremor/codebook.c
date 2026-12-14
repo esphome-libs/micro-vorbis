@@ -128,6 +128,7 @@ static ogg_int32_t _float32_unpack(long val,int *point){
     }
     if(sign)mant= -mant;
   }else{
+    /* value 0; decode_map_ctx_init ignores the point of a zero value */
     *point=-9999;
   }
   return mant;
@@ -861,6 +862,10 @@ static inline int decode_map_ctx_init(decode_map_ctx *ctx,
                                       const codebook *s, int point){
   int add_shift = point - s->q_minp;
   int shiftM    = point - s->q_delp;
+  /* A zero q_min or q_del (zero mantissa, point -9999) is 0 at any scale:
+     use a shift of 0 for it instead of checking or performing its shift */
+  if(s->q_min == 0) add_shift = 0;
+  if(s->q_del == 0) shiftM = 0;
   /* guard against undefined shifts (>=32 or <=-32) from corrupt codebooks */
   if(add_shift>=32 || add_shift<=-32)return(-1);
   if(shiftM>=32    || shiftM<=-32)   return(-1);
