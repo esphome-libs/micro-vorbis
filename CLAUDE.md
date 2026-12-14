@@ -26,7 +26,7 @@ tests/fuzz/                 # libFuzzer harness (self-contained CMake project, n
 
 ### ESP32 (ESP-IDF)
 
-The ESP32 benchmark builds with `idf.py` (CI: ESP-IDF v5.5), one build directory per target with its `sdkconfig` inside. ESP-IDF names a component after its directory, so the checkout must be named `micro-vorbis`.
+The ESP32 benchmark builds with `idf.py` (CI: ESP-IDF v5.5 and v6.1), one build directory per target with its `sdkconfig` inside. ESP-IDF names a component after its directory, so the checkout must be named `micro-vorbis`.
 
 ```bash
 cd examples/decode_benchmark
