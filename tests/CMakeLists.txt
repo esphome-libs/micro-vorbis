@@ -39,6 +39,10 @@ target_compile_definitions(micro_vorbis PRIVATE MICRO_VORBIS_TEST_ALLOC_HOOKS)
 
 add_executable(test_ogg_vorbis_decoder test_ogg_vorbis_decoder.cpp)
 target_link_libraries(test_ogg_vorbis_decoder PRIVATE micro_vorbis)
+# Tremor's C headers, for tests that call its API directly. SYSTEM keeps their
+# C-style casts out of the warnings below.
+target_include_directories(test_ogg_vorbis_decoder SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/tremor)
 target_compile_options(test_ogg_vorbis_decoder PRIVATE
     -Wall
     -Wextra
@@ -106,6 +110,7 @@ set(DECODER_TESTS
     crc_validation
     corrupt_audio_packet_survives
     out_of_range_mode_rejected
+    packet_blocksize_mode_width
     zero_lookup_values
     partial_output_native
     partial_output_varying_buffer
