@@ -62,6 +62,37 @@ STIN int bitrev12(int x){
  * work buffer and a quarter-block mdctright tail (see ivorbiscodec.h).
  * ==================================================================== */
 
+/* Unbiased cross products for presymmetry and the generic butterfly.
+   XPROD31/XNPROD31 floor every product, so the sum output of each pair
+   is low by 1 LSB on average (the difference output's two errors
+   cancel). Those biased outputs feed the transform's DC path, where the
+   bias of every input adds up: on a dense spectrum it puts a fixed
+   offset of about n/1365 16-bit LSB (6 LSB at n=8192) on the two samples
+   at the middle of each long-long overlap. Here the sum is computed as
+   floor(a*t) - floor(b*-v), a floor plus a ceiling, whose errors cancel
+   on average and which is still exact for zero products. The data
+   operands are doubled before MULT32 instead of doubling its result, so
+   each product keeps one more bit; that needs |a|,|b| < 2^30 (64x full
+   scale), which a valid stream stays far below. Costs one negate per
+   twiddle pair. */
+STIN void XPROD31_U(ogg_int32_t a, ogg_int32_t b,
+                    ogg_int32_t t, ogg_int32_t v,
+                    ogg_int32_t *x, ogg_int32_t *y){
+  ogg_int32_t a2=(ogg_int32_t)((ogg_uint32_t)a<<1);
+  ogg_int32_t b2=(ogg_int32_t)((ogg_uint32_t)b<<1);
+  *x = MULT32(a2,t) - MULT32(b2,-v);
+  *y = MULT32(b2,t) - MULT32(a2,v);
+}
+
+STIN void XNPROD31_U(ogg_int32_t a, ogg_int32_t b,
+                     ogg_int32_t t, ogg_int32_t v,
+                     ogg_int32_t *x, ogg_int32_t *y){
+  ogg_int32_t a2=(ogg_int32_t)((ogg_uint32_t)a<<1);
+  ogg_int32_t b2=(ogg_int32_t)((ogg_uint32_t)b<<1);
+  *x = MULT32(a2,t) - MULT32(b2,v);
+  *y = MULT32(b2,t) - MULT32(a2,-v);
+}
+
 STIN void presymmetry(DATA_TYPE *in,int n2,int step){
   DATA_TYPE *aX;
   DATA_TYPE *bX;
@@ -74,13 +105,13 @@ STIN void presymmetry(DATA_TYPE *in,int n2,int step){
   do{
     REG_TYPE  r0= aX[0];
     REG_TYPE  r2= aX[2];
-    XPROD31( r0, r2, T[0], T[1], &aX[0], &aX[2] ); T+=step;
+    XPROD31_U( r0, r2, T[0], T[1], &aX[0], &aX[2] ); T+=step;
     aX-=4;
   }while(aX>=in+n4);
   do{
     REG_TYPE  r0= aX[0];
     REG_TYPE  r2= aX[2];
-    XPROD31( r0, r2, T[1], T[0], &aX[0], &aX[2] ); T-=step;
+    XPROD31_U( r0, r2, T[1], T[0], &aX[0], &aX[2] ); T-=step;
     aX-=4;
   }while(aX>=in);
 
@@ -93,8 +124,8 @@ STIN void presymmetry(DATA_TYPE *in,int n2,int step){
     REG_TYPE  ro0= bX[0];
     REG_TYPE  ro2= bX[2];
 
-    XNPROD31( ro2, ro0, T[1], T[0], &aX[0], &aX[2] ); T+=step;
-    XNPROD31( ri2, ri0, T[0], T[1], &bX[0], &bX[2] );
+    XNPROD31_U( ro2, ro0, T[1], T[0], &aX[0], &aX[2] ); T+=step;
+    XNPROD31_U( ri2, ri0, T[0], T[1], &bX[0], &bX[2] );
 
     aX-=4;
     bX+=4;
@@ -202,27 +233,35 @@ STIN void mdct_butterfly_generic(DATA_TYPE *x,int points,int step){
   DATA_TYPE *x1  = x + points - 4;
   DATA_TYPE *x2  = x + (points>>1) - 4;
   REG_TYPE   r0, r1, r2, r3;
+  int        k;
 
+  /* Each half walks T across the 1024-entry table, so it runs 1024/step
+     times (step is a power of two from 4 to 256). Counting iterations
+     instead of comparing T against the table end lets GCC emit an Xtensa
+     zero-overhead loop and frees a register, which keeps the extra live
+     value of XPROD31_U from spilling elsewhere in mdct_backward. */
+  k = 1024/step;
   do{
     r0 = x1[0] - x1[1]; x1[0] += x1[1];
     r1 = x1[3] - x1[2]; x1[2] += x1[3];
     r2 = x2[1] - x2[0]; x1[1]  = x2[1] + x2[0];
     r3 = x2[3] - x2[2]; x1[3]  = x2[3] + x2[2];
-    XPROD31( r1, r0, T[0], T[1], &x2[0], &x2[2] );
-    XPROD31( r2, r3, T[0], T[1], &x2[1], &x2[3] ); T+=step;
+    XPROD31_U( r1, r0, T[0], T[1], &x2[0], &x2[2] );
+    XPROD31_U( r2, r3, T[0], T[1], &x2[1], &x2[3] ); T+=step;
     x1-=4;
     x2-=4;
-  }while(T<sincos_lookup0+1024);
+  }while(--k);
+  k = 1024/step;
   do{
     r0 = x1[0] - x1[1]; x1[0] += x1[1];
     r1 = x1[2] - x1[3]; x1[2] += x1[3];
     r2 = x2[0] - x2[1]; x1[1]  = x2[1] + x2[0];
     r3 = x2[3] - x2[2]; x1[3]  = x2[3] + x2[2];
-    XNPROD31( r0, r1, T[0], T[1], &x2[0], &x2[2] );
-    XNPROD31( r3, r2, T[0], T[1], &x2[1], &x2[3] ); T-=step;
+    XNPROD31_U( r0, r1, T[0], T[1], &x2[0], &x2[2] );
+    XNPROD31_U( r3, r2, T[0], T[1], &x2[1], &x2[3] ); T-=step;
     x1-=4;
     x2-=4;
-  }while(T>sincos_lookup0);
+  }while(--k);
 }
 
 STIN void mdct_butterflies(DATA_TYPE *x,int points,int shift){

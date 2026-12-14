@@ -226,9 +226,9 @@ Decoding 48 kHz stereo Ogg Vorbis (~128 kbit/s VBR), single stream:
 
 | Chip | Clock | Working buffers | Wall-clock (30s audio) | Per-task RTF | Throughput |
 | ---- | ----- | --------------- | ---------------------- | ------------ | ---------- |
-| ESP32 | 240 MHz | Internal RAM | 4.4s | 0.147 | 6.8x real-time |
-| ESP32-S3 | 240 MHz | PSRAM | 3.0s | 0.100 | 10.0x real-time |
-| ESP32-P4 (rev < 3.0) | 360 MHz | PSRAM | 1.8s | 0.061 | 16.5x real-time |
+| ESP32 | 240 MHz | Internal RAM | 4.7s | 0.156 | 6.4x real-time |
+| ESP32-S3 | 240 MHz | PSRAM | 3.0s | 0.101 | 9.9x real-time |
+| ESP32-P4 (rev < 3.0) | 360 MHz | PSRAM | 1.9s | 0.062 | 16.1x real-time |
 
 On the original ESP32, PSRAM access is much slower than internal SRAM, so the benchmark places decoder state and demuxer buffers in internal RAM (`CONFIG_MICRO_VORBIS_STATE_PREFER_INTERNAL=y`, `CONFIG_MICRO_VORBIS_OGG_DECODER_PREFER_INTERNAL=y`); the ESP32-S3 and ESP32-P4 leave them in PSRAM (the default) with negligible penalty.
 
@@ -236,16 +236,16 @@ The dual-core ESP32-S3 also scales across concurrent streams, each decoder insta
 
 | Concurrent tasks | Wall-clock (30s audio) | Per-task RTF | Throughput |
 | ---------------- | ---------------------- | ------------ | ---------- |
-| 1 | 3.0s | 0.100 | 10.0x real-time |
-| 2 (one per core) | 3.4s | 0.113 | 8.9x real-time each |
-| 3 | 6.7s | 0.222 | 4.5x real-time |
-| 4 | 7.5s | 0.251 | 4.0x real-time |
+| 1 | 3.0s | 0.101 | 9.9x real-time |
+| 2 (one per core) | 3.4s | 0.113 | 8.8x real-time each |
+| 3 | 6.4s | 0.213 | 4.7x real-time |
+| 4 | 7.7s | 0.255 | 3.9x real-time |
 
 Each stream decodes on a single thread. Running a second stream on the other core raises combined throughput to about 18x real-time, but the two cores share one PSRAM bus, so each task slows down under contention: two concurrent streams take 3.4s against 3.0s for one. See [examples/decode_benchmark/README.md](examples/decode_benchmark/README.md) for per-frame timing statistics, the test clip details, and instructions for running your own benchmark.
 
 ## Memory Usage
 
-Heap use depends heavily on the encoded file: sample rate, channel count, and the codebooks the encoder chose all move it. As a reference point, the 48kHz stereo ~128kbit/s clip in the [benchmark example](examples/decode_benchmark/README.md) draws about 37KB total (roughly 20KB internal RAM and 17KB PSRAM) for decoder state, codebook tables, demuxer buffers, and the output buffer combined. Smaller streams use less. Use PSRAM when internal RAM is insufficient.
+Heap use depends heavily on the encoded file: sample rate, channel count, and the codebooks the encoder chose all move it. As a reference point, the 48kHz stereo ~128kbit/s clip in the [benchmark example](examples/decode_benchmark/README.md) draws about 38KB total (roughly 21KB internal RAM and 17KB PSRAM) for decoder state, codebook tables, demuxer buffers, and the output buffer combined. Smaller streams use less. Use PSRAM when internal RAM is insufficient.
 
 | Allocation | Size | Notes |
 | ---------- | ---- | ----- |

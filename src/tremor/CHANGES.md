@@ -230,6 +230,23 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
     `x+5,x+6`, colliding with the pair written just above it and corrupting
     every 4th sample of blocksize-8192 streams. Present in upstream lowmem;
     mainstream encoders rarely emit that blocksize.
+- **Unbiased cross products in `presymmetry` and `mdct_butterfly_generic`**
+  (`XPROD31_U`/`XNPROD31_U` in `mdct.c`). Upstream's `XPROD31`/`XNPROD31`
+  floor each product, so the sum output of every pair is low by 1 LSB on
+  average, and the transform's DC path adds that bias up over all n/2
+  inputs. On a dense spectrum it lands as a fixed offset on the two
+  samples at the middle of each long-long overlap: +1.5, +3 and +6 16-bit
+  LSB at blocksizes 2048, 4096 and 8192 (upstream master and lowmem share
+  it). The fork computes the sum as `floor(a*t) - floor(b*-v)`, a floor
+  plus a ceiling, and doubles the data operands before `MULT32` instead of
+  doubling the result, keeping one more bit per product. This adds one
+  negate per twiddle pair, needs `|a|,|b| < 2^30` (64x full scale), and
+  raises PSNR against libvorbis by 3 to 4 dB on every stream.
+- **Counted loops in `mdct_butterfly_generic`**: both halves count
+  `1024/step` iterations instead of comparing `T` against the table end.
+  GCC then emits Xtensa zero-overhead loops, and the freed register keeps
+  the unbiased cross products from spilling in `presymmetry`. Output is
+  bit-identical.
 - **Raw fixed-point readout**: `mdct_unroll_lap` emits s7.24 `int32` samples
   instead of lowmem's `CLIP_TO_15` 16-bit output. Rounding and clipping live
   in the wrapper (`clip_to_16()` in `ogg_vorbis_decoder.cpp`), which needs
