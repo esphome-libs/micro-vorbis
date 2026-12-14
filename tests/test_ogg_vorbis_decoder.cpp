@@ -26,6 +26,9 @@
 
 #include "micro_vorbis/ogg_vorbis_decoder.h"
 
+// Tremor C API, for checks below the wrapper (vorbis_packet_blocksize)
+#include "ivorbiscodec.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1208,6 +1211,74 @@ static bool test_out_of_range_mode_rejected() {
     return true;
 }
 
+// Splits an Ogg file into its packets. No CRC or serial checks: only for the
+// hand-crafted single-stream fixtures.
+static std::vector<std::vector<uint8_t>> ogg_packets(const std::vector<uint8_t>& data) {
+    std::vector<std::vector<uint8_t>> packets;
+    std::vector<uint8_t> cur;
+    size_t off = 0;
+    while (off + 27 <= data.size() && std::memcmp(&data[off], "OggS", 4) == 0) {
+        const size_t nsegs = data[off + 26];
+        size_t body = off + 27 + nsegs;
+        for (size_t i = 0; i < nsegs && body <= data.size(); i++) {
+            const size_t lace = data[off + 27 + i];
+            if (body + lace > data.size()) {
+                return packets;
+            }
+            cur.insert(cur.end(), data.begin() + static_cast<long>(body),
+                       data.begin() + static_cast<long>(body + lace));
+            body += lace;
+            if (lace < 255) {
+                packets.push_back(cur);
+                cur.clear();
+            }
+        }
+        off = body;
+    }
+    return packets;
+}
+
+static bool test_packet_blocksize_mode_width() {
+    // vorbis_packet_blocksize must read the packet mode field with
+    // ilog(modes - 1) bits (Vorbis I section 4.3.1), the width vorbis_synthesis
+    // uses. modes3_badmode.ogg has 3 modes (2-bit field); its first audio
+    // packet encodes mode 3, which is out of range, and the next two encode
+    // mode 0. Reading 1 bit (floor(log2(modes))) would see mode 1 and accept
+    // the bad packet.
+    std::vector<uint8_t> data = read_file("modes3_badmode.ogg");
+    std::vector<std::vector<uint8_t>> packets = ogg_packets(data);
+    CHECK_EQ(packets.size(), 6);
+
+    vorbis_info vi{};
+    vorbis_info_init(&vi);
+    bool ok = true;
+    for (size_t i = 0; i < packets.size() && ok; i++) {
+        ogg_packet op{};
+        op.packet = packets[i].data();
+        op.bytes = static_cast<long>(packets[i].size());
+        op.b_o_s = i == 0 ? 1 : 0;
+        op.packetno = static_cast<ogg_int64_t>(i);
+        if (i < 3) {
+            ok = vorbis_synthesis_headerin(&vi, &op) == 0;
+            if (i == 2) {
+                // A header packet is not audio
+                ok = ok && vorbis_packet_blocksize(&vi, &op) == OV_ENOTAUDIO;
+            }
+            continue;
+        }
+        const long expected = i == 3 ? OV_EBADPACKET : 256;
+        const long got = vorbis_packet_blocksize(&vi, &op);
+        if (got != expected) {
+            std::printf("    packet %zu: vorbis_packet_blocksize %ld, expected %ld\n", i, got,
+                        expected);
+            ok = false;
+        }
+    }
+    vorbis_info_clear(&vi);
+    CHECK(ok);
+    return true;
+}
+
 static bool test_zero_lookup_values() {
     // Codebook lookup minimum or delta of exactly 0.0 (a zero-mantissa Vorbis
     // float, which Tremor unpacks with a -9999 exponent). The value is 0 at any
@@ -1719,6 +1790,7 @@ static const TestCase TESTS[] = {
     {"crc_validation", test_crc_validation},
     {"corrupt_audio_packet_survives", test_corrupt_audio_packet_survives},
     {"out_of_range_mode_rejected", test_out_of_range_mode_rejected},
+    {"packet_blocksize_mode_width", test_packet_blocksize_mode_width},
     {"zero_lookup_values", test_zero_lookup_values},
     {"partial_output_native", test_partial_output_native},
     {"partial_output_varying_buffer", test_partial_output_varying_buffer},

@@ -409,11 +409,16 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
     to `modes`/`maps`/`times`/`floors`/`residues` (cap `VI_SETUP_MAX`, 64).
     Each count is published to `ci` only after its table(s) are allocated
     zeroed, so a nonzero count always has its tables.
-    Because an audio packet's `mode` field is read with `ilog(modes)` bits, a
-    non-power-of-two mode count lets a packet encode `mode >= modes`, which
-    against a right-sized table is a heap OOB read; `_vorbis_synthesis1` and
-    `vorbis_packet_blocksize` bound `mode` against `ci->modes` (returning
-    `OV_EBADPACKET`) before any `mode_param[mode]` access. `passlimit` and
+    Because an audio packet's `mode` field is `ilog(modes - 1)` bits wide
+    (Vorbis I section 4.3.1), a non-power-of-two mode count lets a packet
+    encode `mode >= modes`, which against a right-sized table is a heap OOB
+    read; `_vorbis_synthesis1` and `vorbis_packet_blocksize` bound `mode`
+    against `ci->modes` (returning `OV_EBADPACKET`) before any
+    `mode_param[mode]` access. `vorbis_packet_blocksize` reads the field at
+    that width with codebook.c's `_ilog`, matching `_vorbis_synthesis1` and
+    libvorbis; master (and lowmem) read `floor(log2(modes))` bits, which is
+    one bit short for any non-power-of-two count above 2, so it decoded the
+    wrong mode and the bound could not fire. `passlimit` and
     `coupling_passes` keep master's fixed shape.
   - `vorbis_info_mapping0` (`mapping0.c`): `chmuxlist`, `coupling_mag`,
     `coupling_ang` sized to `vi->channels` / `coupling_steps` (caps
@@ -582,7 +587,7 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 | `mdct.c` | Lowmem's half-block transform plus `mdct_shift_right`/`mdct_unroll_lap`; two fixes vs lowmem; raw s7.24 output; `const LOOKUP_T *` table pointers |
 | `mdct.h` | In-place `mdct_backward` signature; no `mdct_forward`; declares `mdct_shift_right`/`mdct_unroll_lap` |
 | `block.{c,h}` | Block arena and DSP setup arena with their sizing functions; `ARENA_STACK`; `vorbis_synthesis_init_ex`; `pcmavail`/`lapout`/`read` readout; bookkeeping-only `blockin` with hardened granule trim; `work`/`mdctright` allocation; `_clear_retain` variants; `_vds_init` drops a lent codebook scratch |
-| `synthesis.c` | Master's, plus the `mode >= ci->modes` guards in `_vorbis_synthesis1` and `vorbis_packet_blocksize` and the kept-channel `mdct_shift_right` loop in `_vorbis_synthesis1` |
+| `synthesis.c` | Master's, plus the `mode >= ci->modes` guards in `_vorbis_synthesis1` and `vorbis_packet_blocksize`, the `ilog(modes - 1)` mode-field width in `vorbis_packet_blocksize`, and the kept-channel `mdct_shift_right` loop in `_vorbis_synthesis1` |
 | `ivorbiscodec.h` | Arena, `work`/`mdctright`, and `channel_keep` fields; `vorbis_info_heap` and the codebook scratch in `vorbis_info`; `_clear_retain` declarations; `vorbis_comment` and encoder-only declarations absent; `comment_header_seen` in `vorbis_info`; `vorbis_synthesis_headerin` without a comment parameter |
 | `backends.h` | `arena_size` vtable callback; right-sized pointer arrays with `VIM_*`/`VIR_*` caps; residue/floor1 setup structs carry their decode-time precompute; `vorbis_info_floor0::look_cache`; no `vorbis_look_*` struct definitions |
 | `info.c` | No comment machinery; lowmem-style flat `book_param` unpack; right-sized setup tables; setup heaps; `vorbis_info_clear_retain`; `vorbis_info_lend_scratch`; codebook scratch release; count and NULL guards; no `vorbis_info_blocksize`/`vorbis_synthesis_idheader`; blocksize-exponent guard |
