@@ -15,7 +15,7 @@ Benchmarks Vorbis decoding performance by decoding a 30-second Ogg Vorbis clip i
 
 ### Prerequisites
 
-- ESP-IDF (CI builds with v5.5)
+- ESP-IDF v5.5 or v6.x (CI builds with v5.5 and v6.1)
 - ESP32, ESP32-S3, or ESP32-P4 development board with PSRAM
 
 ### Build and Flash
