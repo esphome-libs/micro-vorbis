@@ -742,10 +742,10 @@ static bool test_downmix_mono_from_stereo() {
     CHECK_EQ(out.sample_rate, ref.sample_rate);
     CHECK_EQ(out.pcm.size(), ref.pcm.size() / 2);
 
-    // A stereo source takes the one-stage unity path in downmix_stereo() (no
-    // BS.775 normalization), so mono is (L + R + 1) >> 1 of truncating-scaled
-    // full-precision samples; vs the rounded native path the results may
-    // differ by at most 1 LSB.
+    // A stereo source folds to mono as the half-sum of L and R, mixed in the spectral domain at
+    // full precision and then rounded once to int16. The reference averages the two rounded native
+    // planes (each up to 0.5 LSB off) and rounds the half-sum again, so the two may differ by at
+    // most 1 LSB.
     for (size_t i = 0; i < out.pcm.size(); i++) {
         int expected = (ref.pcm[2 * i] + ref.pcm[2 * i + 1] + 1) >> 1;
         if (std::abs(out.pcm[i] - expected) > 1) {
@@ -770,9 +770,9 @@ static bool test_upmix_stereo_from_mono() {
     for (size_t i = 0; i < ref.pcm.size(); i++) {
         // A mono source must be duplicated identically to both channels
         CHECK_EQ(out.pcm[2 * i], out.pcm[2 * i + 1]);
-        // Mono sources use the one-stage unity path (truncating) vs the
-        // rounded native path: at most 1 LSB apart
-        if (std::abs(out.pcm[2 * i] - ref.pcm[i]) > 1) {
+        // The duplicated plane takes the same rounded copy as a native decode,
+        // so it is bit-exact.
+        if (out.pcm[2 * i] != ref.pcm[i]) {
             std::printf("    frame %zu: L=%d native=%d\n", i, out.pcm[2 * i], ref.pcm[i]);
             return false;
         }
@@ -780,16 +780,18 @@ static bool test_upmix_stereo_from_mono() {
     return true;
 }
 
-static bool test_downmix_stereo_from_multichannel() {
-    // Per-source-layout fold weights in the Vorbis I channel order (spec
-    // section 4.3.9), restated independently from downmix_stereo(): fronts at
-    // unity, center/surrounds at -3 dB, LFE dropped, and the whole fold scaled
-    // by the ITU-R BS.775 normalization gain 1/(row weight sum) so a full-scale
-    // mix cannot clip. Error budget vs the decoder: the rounded int16 native
-    // planes are each up to 0.5 LSB off, and the gain scales their weighted sum
-    // back to exactly 0.5; the decoder's Q19 term truncations add < 0.1 (at most
-    // 4 terms x 1/16 LSB, shrunk further by the gain) and its final Q15
-    // truncation < 1, so a tolerance of 2 covers every layout.
+// Check the smart downmix of every multichannel fixture to out_channels (1 or 2)
+// against a fold of the rounded native planes. Per-source-layout weights are in
+// the Vorbis I channel order (spec section 4.3.9), restated independently from
+// build_spectral_mix(): fronts at unity, center/surrounds at -3 dB, LFE dropped,
+// and the whole fold scaled by the ITU-R BS.775 normalization gain
+// 1/(row weight sum) so a full-scale mix cannot clip. Mono is the half-sum of the
+// stereo pair. Error budget vs the decoder: the rounded int16 native planes are
+// each up to 0.5 LSB off, and the gain scales their weighted sum back to at most
+// 0.5; the decoder mixes the spectra at full precision and rounds once to int16
+// (0.5), plus a negligible Q31 weight-rounding term. That is just over 1 LSB in
+// the worst case, so the tolerance is 2.
+static bool check_multichannel_fold(int out_channels) {
     constexpr double M = 0.7071067811865476;
     constexpr int TOLERANCE = 2;
     // Fields ordered pointer, 8-byte-aligned arrays, then the 4-byte int to
@@ -810,6 +812,8 @@ static bool test_downmix_stereo_from_multichannel() {
         {"surround50_44100.ogg", {1, M, 0, M, 0}, {0, M, 1, 0, M}, 5},
         // 6: FL C FR RL RR LFE (LFE dropped)
         {"surround51_48000.ogg", {1, M, 0, M, 0, 0}, {0, M, 1, 0, M, 0}, 6},
+        // 6 again, with short blocks and long/short transitions
+        {"surround51_transients_48000.ogg", {1, M, 0, M, 0, 0}, {0, M, 1, 0, M, 0}, 6},
         // 7: FL C FR SL SR RC LFE (RC to both sides; LFE dropped)
         {"surround61_48000.ogg", {1, M, 0, M, 0, M, 0}, {0, M, 1, 0, M, M, 0}, 7},
         // 8: FL C FR SL SR RL RR LFE (LFE dropped)
@@ -821,13 +825,13 @@ static bool test_downmix_stereo_from_multichannel() {
         CHECK(!ref.errored);
         CHECK_EQ(ref.channels, c.channels);
 
-        OggVorbisDecoder dec(2);
+        OggVorbisDecoder dec(static_cast<uint8_t>(out_channels));
         DecodeOutput out = decode_file(dec, c.file);
         CHECK(!out.errored);
         CHECK(out.eos);
-        CHECK_EQ(out.channels, 2);
+        CHECK_EQ(out.channels, static_cast<uint32_t>(out_channels));
         size_t frames = ref.pcm.size() / c.channels;
-        CHECK_EQ(out.pcm.size(), frames * 2);
+        CHECK_EQ(out.pcm.size(), frames * static_cast<size_t>(out_channels));
 
         // Normalization gain from the weight row sum (symmetric across L/R).
         double row_sum = 0;
@@ -853,8 +857,15 @@ static bool test_downmix_stereo_from_multichannel() {
             // decoder's clip_to_16()'d output.
             CHECK(std::abs(exp_l) < INT16_MAX);
             CHECK(std::abs(exp_r) < INT16_MAX);
-            if (std::abs(out.pcm[2 * i] - exp_l) > TOLERANCE ||
-                std::abs(out.pcm[2 * i + 1] - exp_r) > TOLERANCE) {
+            if (out_channels == 1) {
+                const double exp_m = (exp_l + exp_r) / 2;
+                if (std::abs(out.pcm[i] - exp_m) > TOLERANCE) {
+                    std::printf("    %s frame %zu: M=%d expected~%.1f\n", c.file, i, out.pcm[i],
+                                exp_m);
+                    return false;
+                }
+            } else if (std::abs(out.pcm[2 * i] - exp_l) > TOLERANCE ||
+                       std::abs(out.pcm[2 * i + 1] - exp_r) > TOLERANCE) {
                 std::printf("    %s frame %zu: L=%d R=%d expected~(%.1f, %.1f)\n", c.file, i,
                             out.pcm[2 * i], out.pcm[2 * i + 1], exp_l, exp_r);
                 return false;
@@ -862,6 +873,14 @@ static bool test_downmix_stereo_from_multichannel() {
         }
     }
     return true;
+}
+
+static bool test_downmix_stereo_from_multichannel() {
+    return check_multichannel_fold(2);
+}
+
+static bool test_downmix_mono_from_multichannel() {
+    return check_multichannel_fold(1);
 }
 
 static bool test_selection_planes_bit_exact() {
@@ -1577,8 +1596,9 @@ static bool test_partial_output_downmix_selection() {
         {"stereo_44100.ogg", {1, nullptr, 0}},      // stereo to mono
         {"mono_44100.ogg", {2, nullptr, 0}},        // mono to stereo
         {"transients_44100.ogg", {1, nullptr, 0}},  // short blocks and transitions, to mono
-        {"surround51_48000.ogg", {0, fronts, 2}},   // role selection
-        {"surround51_48000.ogg", {0, lfe_bc, 3}},   // role selection with an absent role
+        {"surround51_transients_48000.ogg", {2, nullptr, 0}},  // 5.1 short blocks, to stereo
+        {"surround51_48000.ogg", {0, fronts, 2}},              // role selection
+        {"surround51_48000.ogg", {0, lfe_bc, 3}},              // role selection with an absent role
     };
     for (const Case& c : cases) {
         DecodeOutput ref = reference_decode_config(c.file, c.cfg);
@@ -1782,6 +1802,7 @@ static const TestCase TESTS[] = {
     {"downmix_mono_from_stereo", test_downmix_mono_from_stereo},
     {"upmix_stereo_from_mono", test_upmix_stereo_from_mono},
     {"downmix_stereo_from_multichannel", test_downmix_stereo_from_multichannel},
+    {"downmix_mono_from_multichannel", test_downmix_mono_from_multichannel},
     {"selection_planes_bit_exact", test_selection_planes_bit_exact},
     {"selection_absent_role_silence", test_selection_absent_role_silence},
     {"selection_mono_routing", test_selection_mono_routing},

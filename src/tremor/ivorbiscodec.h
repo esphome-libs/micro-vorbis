@@ -170,6 +170,20 @@ typedef struct vorbis_dsp_state{
      via vorbis_synthesis_init_ex) because it gates arena-owned buffers. */
   unsigned char *channel_keep;
 
+  /* microVorbis: spectral downmix. When mix_out is 1 or 2, mapping0_inverse
+     folds the floor-applied spectra of source planes 0..mix_src-1 into planes
+     0..mix_out-1 (in place) before the iMDCT, so only mix_out planes are
+     transformed and overlap-added. The iMDCT, windowing and overlap-add are
+     linear and every channel of a packet shares one block size and window, so
+     this matches mixing the decoded PCM to within fixed-point rounding (under
+     1 LSB of the int16 output). mix_w[o][k] is source k's weight for output o in Q31; a source
+     that is not an output plane and has zero weight (the LFE) skips its
+     floor apply. 0 = off.
+     Set by vorbis_synthesis_set_mix after init; cleared by every init. */
+  int mix_out;
+  int mix_src;
+  ogg_int32_t mix_w[2][8];
+
   /* microVorbis: single pre-sized arena holding every DSP-setup allocation
      (private_state, the work/mdctright/channel_keep pointer arrays, every
      channel's work[] plane, each kept channel's mdctright[] tail, b->mode, and
@@ -272,6 +286,14 @@ extern int      vorbis_synthesis_headerin(vorbis_info *vi,ogg_packet *op);
 extern int      vorbis_synthesis_init_ex(vorbis_dsp_state *v,vorbis_info *vi,
                                          const unsigned char *keep,int n);
 extern int      vorbis_synthesis_restart(vorbis_dsp_state *v);
+/* microVorbis: enable the spectral downmix (see vorbis_dsp_state::mix_out).
+   out is 1 or 2 and below vi->channels; w holds out rows of Q31 weights, of
+   which the first src (1..8, at most vi->channels) are used. Weights must be
+   non-negative and each row must sum to at most 2^31 (1.0), so the mix cannot
+   overflow. The DSP state must have been initialized keeping exactly planes
+   0..out-1. Returns 0, or nonzero (leaving the mix off) on invalid arguments. */
+extern int      vorbis_synthesis_set_mix(vorbis_dsp_state *v,int out,
+                                         const ogg_int32_t (*w)[8],int src);
 extern int      vorbis_synthesis(vorbis_block *vb,ogg_packet *op);
 extern int      vorbis_synthesis_trackonly(vorbis_block *vb,ogg_packet *op);
 extern int      vorbis_synthesis_blockin(vorbis_dsp_state *v,vorbis_block *vb);

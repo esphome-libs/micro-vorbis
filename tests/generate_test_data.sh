@@ -54,7 +54,7 @@ gen surround51_48000.ogg \
     "0.25*sin(2*PI*300*t)|0.25*sin(2*PI*500*t)|0.25*sin(2*PI*700*t)|0.25*sin(2*PI*60*t)|0.25*sin(2*PI*900*t)|0.25*sin(2*PI*1100*t)" \
     5.1 48000 1.5
 
-# Remaining downmix_stereo() channel counts (exprs are in the WAV layout order
+# Remaining downmix channel counts (exprs are in the WAV layout order
 # named; oggenc remaps each to the Vorbis order the decoder sees).
 # 3.0: FL FR FC
 gen surround30_44100.ogg \
@@ -87,6 +87,13 @@ gen surround71_48000.ogg \
 gen transients_44100.ogg \
     "0.05*sin(2*PI*220*t)+0.35*sin(2*PI*1500*t)*lt(mod(t,0.3),0.015)|0.05*sin(2*PI*330*t)+0.35*sin(2*PI*2500*t)*lt(mod(t+0.1,0.3),0.015)" \
     stereo 44100 2
+
+# 5.1 with staggered clicks over quiet per-channel tones, so the multichannel
+# downmix crosses short blocks and long/short transitions (WAV order FL FR FC LFE
+# BL BR; the LFE carries only its tone)
+gen surround51_transients_48000.ogg \
+    "0.05*sin(2*PI*300*t)+0.3*sin(2*PI*1500*t)*lt(mod(t,0.3),0.015)|0.05*sin(2*PI*500*t)+0.3*sin(2*PI*2500*t)*lt(mod(t+0.05,0.3),0.015)|0.05*sin(2*PI*700*t)+0.3*sin(2*PI*2000*t)*lt(mod(t+0.1,0.3),0.015)|0.1*sin(2*PI*60*t)|0.05*sin(2*PI*900*t)+0.3*sin(2*PI*3000*t)*lt(mod(t+0.15,0.3),0.015)|0.05*sin(2*PI*1100*t)+0.3*sin(2*PI*3500*t)*lt(mod(t+0.2,0.3),0.015)" \
+    5.1 48000 1.5
 
 # Start-trimmed copy of stereo_44100.ogg (its first audio granule lowered)
 python3 craft_start_trim.py data/stereo_44100.ogg data/start_trim_44100.ogg

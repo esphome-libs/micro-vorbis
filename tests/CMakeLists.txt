@@ -73,6 +73,7 @@ foreach(fixture
     quad_44100.ogg
     surround50_44100.ogg
     surround51_48000.ogg
+    surround51_transients_48000.ogg
     surround61_48000.ogg
     surround71_48000.ogg
     modes3_badmode.ogg
@@ -102,6 +103,7 @@ set(DECODER_TESTS
     downmix_mono_from_stereo
     upmix_stereo_from_mono
     downmix_stereo_from_multichannel
+    downmix_mono_from_multichannel
     selection_planes_bit_exact
     selection_absent_role_silence
     selection_mono_routing
