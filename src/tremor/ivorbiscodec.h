@@ -291,7 +291,8 @@ extern int      vorbis_synthesis_restart(vorbis_dsp_state *v);
    which the first src (1..8, at most vi->channels) are used. Weights must be
    non-negative and each row must sum to at most 2^31 (1.0), so the mix cannot
    overflow. The DSP state must have been initialized keeping exactly planes
-   0..out-1. Returns 0, or nonzero (leaving the mix off) on invalid arguments. */
+   0..out-1; that init starts with the mix off. Returns 0, or nonzero
+   (changing nothing) on invalid arguments. */
 extern int      vorbis_synthesis_set_mix(vorbis_dsp_state *v,int out,
                                          const ogg_int32_t (*w)[8],int src);
 extern int      vorbis_synthesis(vorbis_block *vb,ogg_packet *op);
