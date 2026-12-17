@@ -206,6 +206,43 @@ static vorbis_look_floor *mapping0_floor_look(codec_setup_info *ci,int floornum,
   return (vorbis_look_floor *)ci->floor_param[floornum];
 }
 
+static void mapping0_spectral_mix(vorbis_dsp_state *vd,int bins){
+  ogg_int32_t *src[8];
+  ogg_int32_t w0[8],w1[8];
+  ogg_int32_t *o0=vd->work[0];
+  ogg_int32_t *o1=vd->work[1];
+  int k,j,m=0;
+
+  /* Gather only the sources with a nonzero weight (the LFE has none). */
+  for(k=0;k<vd->mix_src;k++){
+    if(!vd->mix_w[0][k] && !(vd->mix_out>1 && vd->mix_w[1][k]))continue;
+    src[m]=vd->work[k];
+    w0[m]=vd->mix_w[0][k];
+    w1[m]=vd->mix_out>1?vd->mix_w[1][k]:0;
+    m++;
+  }
+
+  if(vd->mix_out==1){
+    for(j=0;j<bins;j++){
+      ogg_int64_t a=(ogg_int64_t)1<<30;
+      for(k=0;k<m;k++)a+=(ogg_int64_t)src[k][j]*w0[k];
+      o0[j]=(ogg_int32_t)(a>>31);
+    }
+  }else{
+    for(j=0;j<bins;j++){
+      ogg_int64_t a=(ogg_int64_t)1<<30;
+      ogg_int64_t b=(ogg_int64_t)1<<30;
+      for(k=0;k<m;k++){
+        ogg_int32_t x=src[k][j];
+        a+=(ogg_int64_t)x*w0[k];
+        b+=(ogg_int64_t)x*w1[k];
+      }
+      o0[j]=(ogg_int32_t)(a>>31);
+      o1[j]=(ogg_int32_t)(b>>31);
+    }
+  }
+}
+
 static int mapping0_inverse(vorbis_block *vb,vorbis_look_mapping *l){
   vorbis_dsp_state     *vd=vb->vd;
   vorbis_info          *vi=vd->vi;
@@ -312,13 +349,22 @@ static int mapping0_inverse(vorbis_block *vb,vorbis_look_mapping *l){
     int floornum;
     vorbis_func_floor *floor_func;
     vorbis_look_floor *floor_look;
-    if(keep && !vorbis_keep_get(keep,i))continue;
+    if(keep && !vorbis_keep_get(keep,i) &&
+       !(vd->mix_out && i<vd->mix_src &&
+         (vd->mix_w[0][i] || (vd->mix_out>1 && vd->mix_w[1][i]))))continue;
 
     floornum=info->floorsubmap[submap];
     floor_func=_floor_P[ci->floor_type[floornum]];
     floor_look=mapping0_floor_look(ci,floornum,(int)vb->W);
     floor_func->inverse2(vb,floor_look,floormemo[i],pcm);
   }
+
+  /* microVorbis: spectral downmix (see vorbis_dsp_state::mix_out). Planes
+     0..mix_out-1 are both sources and outputs, so each bin reads every source
+     before writing either output. Accumulating in 64 bits and rounding once
+     keeps the mix to a single quantization. */
+  if(vd->mix_out)
+    mapping0_spectral_mix(vd,n/2);
 
   /* transform the working vector in place (half-block iMDCT; the final
      deinterleave/expansion + windowing/overlap-add happens later, at PCM

@@ -446,6 +446,35 @@ int vorbis_synthesis_init_ex(vorbis_dsp_state *v,vorbis_info *vi,
   return 0;
 }
 
+int vorbis_synthesis_set_mix(vorbis_dsp_state *v,int out,
+			     const ogg_int32_t (*w)[8],int src){
+  int ch,o,k;
+  if(!v || !v->vi || !v->channel_keep || !w)return 1;
+  ch=v->vi->channels;
+  if(out<1 || out>2 || out>=ch || src<1 || src>8 || src>ch)return 1;
+  /* The kept planes must be exactly the mix outputs: they are the only ones
+     with an overlap tail (mdctright) and the only ones transformed. */
+  for(k=0;k<ch;k++)
+    if(vorbis_keep_get(v->channel_keep,k)!=(k<out))return 1;
+  /* Non-negative weights summing to at most 1.0 per row bound every mixed bin
+     by the largest source bin, so mapping0_spectral_mix's 64-bit accumulator
+     cannot overflow and its rounded result fits an int32. */
+  for(o=0;o<out;o++){
+    ogg_int64_t sum=0;
+    for(k=0;k<src;k++){
+      if(w[o][k]<0)return 1;
+      sum+=w[o][k];
+    }
+    if(sum>((ogg_int64_t)1<<31))return 1;
+  }
+  for(o=0;o<out;o++)
+    for(k=0;k<src;k++)
+      v->mix_w[o][k]=w[o][k];
+  v->mix_src=src;
+  v->mix_out=out;
+  return 0;
+}
+
 void vorbis_dsp_clear(vorbis_dsp_state *v){
   if(v){
     /* The entire DSP state (private_state, the work/mdctright/channel_keep

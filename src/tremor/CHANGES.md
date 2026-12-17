@@ -477,11 +477,27 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   - CPU: `mapping0_inverse` skips floor-apply (`inverse2`) and the half-block
     iMDCT for unkept channels; `_vorbis_synthesis1` skips their
     `mdct_shift_right`; `vorbis_synthesis_lapout` returns `OV_EINVAL` for an
-    unkept channel. Kept channels traverse identical code, so their output is
-    bit-exact against a full decode.
+    unkept channel. Without a spectral downmix (below), kept channels traverse
+    identical code, so their output is bit-exact against a full decode. With
+    one, unkept sources with a nonzero weight are still floor-applied, and the
+    kept planes hold the mix.
   - Memory: `work[i]` is allocated for every channel; only `mdctright[i]` is
     skipped for dropped channels. Saving is
     `(channels - kept) * (blocksizes[1]/4) * 4` bytes.
+- **Spectral downmix** (`ivorbiscodec.h`, `block.c`, `mapping0.c`):
+  `vorbis_synthesis_set_mix()` stores a 1- or 2-row Q31 weight matrix over up
+  to 8 source channels in `vorbis_dsp_state::mix_out`/`mix_src`/`mix_w`; every
+  init clears it. When set, `mapping0_inverse` applies the floor to every
+  source with a nonzero weight (even unkept ones), then
+  `mapping0_spectral_mix` folds those spectra into `work[0..mix_out-1]` in
+  place, accumulating in 64 bits and rounding once, before the iMDCT. The
+  iMDCT, windowing and overlap-add are linear and all channels of a packet
+  share one block size and window, so this matches mixing the decoded PCM to
+  within rounding, while only the output channels are transformed and
+  overlap-added. The caller keeps exactly planes `0..mix_out-1` in the
+  decode mask, so the dropped sources also get no `mdctright` tail.
+  `vorbis_synthesis_set_mix` rejects negative weights and rows summing above
+  2^31, which bounds every mixed bin by the largest source bin.
 
 ## Portability and Housekeeping
 
@@ -522,9 +538,10 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   declared; `mdct_shift_right` and `mdct_unroll_lap` are.
 - **`ivorbiscodec.h`**: no encoder-only declarations (`vorbis_comment_add`,
   `vorbis_comment_add_tag`); `vorbis_block` carries the block-arena fields
-  and `vorbis_dsp_state` the setup-arena, `work`, `mdctright`, and
-  `channel_keep` fields; `vorbis_synthesis_init_ex` is the only
-  synthesis-init entry point; `vorbis_synthesis_read`'s parameter is named
+  and `vorbis_dsp_state` the setup-arena, `work`, `mdctright`,
+  `channel_keep`, and spectral-downmix (`mix_out`/`mix_src`/`mix_w`) fields;
+  `vorbis_synthesis_init_ex` is the only synthesis-init entry point, and
+  `vorbis_synthesis_set_mix` enables the spectral downmix; `vorbis_synthesis_read`'s parameter is named
   `samples` in both declaration and definition.
 - **Warning hygiene**: unused parameters required by the backend
   function-pointer signatures are cast to `void` (`vorbis_lsp_to_curve`'s
@@ -603,12 +620,12 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 | `codec_internal.h` | Master's, with a single heap `codebook *book_param`, the eight setup tables as right-sized pointers under `VI_SETUP_MAX`, and the setup-heap allocator declarations |
 | `mdct.c` | Lowmem's half-block transform plus `mdct_shift_right`/`mdct_unroll_lap`; two fixes vs lowmem; raw s7.24 output; `const LOOKUP_T *` table pointers |
 | `mdct.h` | In-place `mdct_backward` signature; no `mdct_forward`; declares `mdct_shift_right`/`mdct_unroll_lap` |
-| `block.{c,h}` | Block arena and DSP setup arena with their sizing functions; `ARENA_STACK`; `vorbis_synthesis_init_ex`; `pcmavail`/`lapout`/`read` readout; bookkeeping-only `blockin` with hardened granule trim; `work`/`mdctright` allocation; `_clear_retain` variants; `_vds_init` drops a lent codebook scratch |
+| `block.{c,h}` | Block arena and DSP setup arena with their sizing functions; `ARENA_STACK`; `vorbis_synthesis_init_ex`; `pcmavail`/`lapout`/`read` readout; bookkeeping-only `blockin` with hardened granule trim; `work`/`mdctright` allocation; `vorbis_synthesis_set_mix`; `_clear_retain` variants; `_vds_init` drops a lent codebook scratch |
 | `synthesis.c` | Master's, plus the `mode >= ci->modes` guards in `_vorbis_synthesis1` and `vorbis_packet_blocksize`, the `ilog(modes - 1)` mode-field width in `vorbis_packet_blocksize`, and the kept-channel `mdct_shift_right` loop in `_vorbis_synthesis1` |
-| `ivorbiscodec.h` | Arena, `work`/`mdctright`, and `channel_keep` fields; `vorbis_info_heap` and the codebook scratch in `vorbis_info`; `_clear_retain` declarations; `vorbis_comment` and encoder-only declarations absent; `comment_header_seen` in `vorbis_info`; `vorbis_synthesis_headerin` without a comment parameter |
+| `ivorbiscodec.h` | Arena, `work`/`mdctright`, `channel_keep`, and spectral-downmix (`mix_*`) fields; `vorbis_synthesis_set_mix` declaration; `vorbis_info_heap` and the codebook scratch in `vorbis_info`; `_clear_retain` declarations; `vorbis_comment` and encoder-only declarations absent; `comment_header_seen` in `vorbis_info`; `vorbis_synthesis_headerin` without a comment parameter |
 | `backends.h` | `arena_size` vtable callback; right-sized pointer arrays with `VIM_*`/`VIR_*` caps; residue/floor1 setup structs carry their decode-time precompute; `vorbis_info_floor0::look_cache`; no `vorbis_look_*` struct definitions |
 | `info.c` | No comment machinery; lowmem-style flat `book_param` unpack; right-sized setup tables; setup heaps; `vorbis_info_clear_retain`; `vorbis_info_lend_scratch`; codebook scratch release; count and NULL guards; no `vorbis_info_blocksize`/`vorbis_synthesis_idheader`; blocksize-exponent guard |
-| `mapping0.c` | `ARENA_STACK` temporaries; writes `vd->work[]`; decode-mask gate on floor-apply/iMDCT; right-sized `chmuxlist`/coupling arrays from the setup heap; no-op `mapping0_free_info`; look-free dispatch with floor0 `look_cache`; no `seq`/`_analysis_output` |
+| `mapping0.c` | `ARENA_STACK` temporaries; writes `vd->work[]`; decode-mask gate on floor-apply/iMDCT; `mapping0_spectral_mix` before the iMDCT; right-sized `chmuxlist`/coupling arrays from the setup heap; no-op `mapping0_free_info`; look-free dispatch with floor0 `look_cache`; no `seq`/`_analysis_output` |
 | `res012.c` | Right-sized `secondstages`/`booklist` from the setup heap; no-op `res0_free_info`; `stagemasks`/`stagebooks`/`stages` built at unpack; arithmetic class-index decode with the `partvals` bound; flat `unsigned char` `partword` rows; identity `res0_look`; no `TRAIN_RES` block |
 | `floor0.c` | Setup validation (`ampbits`, `numbooks`, book `dec_type`/`dim`); setup struct from the setup heap; no-op `floor0_free_info`; unsigned-cast shifts; `vorbis_invsqlook_i` guard; `static vorbis_lsp_to_curve`; `floor0_look` on the setup arena with `floor0_arena_size`; `(void)` casts |
 | `floor1.c` | Right-sized setup arrays from the setup heap; no-op `floor1_free_info`; `forward_index`/neighbors built at unpack; identity `floor1_look`; `floor1_quant_q[4]`; unsigned-cast `room`; tail loop applies the dB lookup; no `<math.h>` |

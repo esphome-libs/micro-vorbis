@@ -109,7 +109,7 @@ static inline int16_t round_to_16(ogg_int32_t val) {
 
 // Apply op(i) to every sample index in [0, num_samples), four indices per loop
 // iteration. The four calls in a step are independent, so the compiler can pipeline
-// the per-sample work (the round/clip or downmix chain) across lanes; the tail loop
+// the per-sample work (the round/clip chain) across lanes; the tail loop
 // covers a count that is not a multiple of four. op is a small functor that inlines
 // fully at -O2, so this adds no call overhead - it just hoists the 4x-unroll
 // scaffolding that the PCM conversion paths below would otherwise each repeat inline.
@@ -128,112 +128,90 @@ static inline void unrolled_for(size_t num_samples, Op op) {
 }
 
 // Convert one planar source channel to int16 and scatter it into the interleaved
-// output at output channel ch (stride = out_channels). Shared by the raw
-// channel-selection and native-copy paths, which differ only in how src and ch
-// are chosen.
+// output at output channel ch (stride = out_channels). Shared by every output path
+// (raw channel selection, upmix, and the native copy, which a smart downmix also
+// takes); they differ only in how src and ch are chosen.
 static inline void emit_plane(const ogg_int32_t* src, int16_t* dst, size_t num_samples,
                               uint8_t out_channels, uint8_t ch) {
     unrolled_for(num_samples, [&](size_t i) { dst[i * out_channels + ch] = round_to_16(src[i]); });
 }
 
-// Smart-downmix coefficients. The fold follows ITU-R BS.775 (also the ATSC A/52
-// Lo/Ro defaults): front channels weighted 1.0, center and surround channels
-// 0.7071 (-3 dB), LFE dropped, and the whole equation scaled by a per-layout
-// normalization gain g = 1 / (sum of one output channel's weights) so that a
-// full-scale mix cannot exceed int16 range. BS.775 leaves overload protection
-// as an overall attenuation of the linear fold; applying it after the sum is
-// algebraically identical to folding it into the weights but quantizes the
-// output only once.
+// Smart-downmix weights. The fold follows ITU-R BS.775 (also the ATSC A/52 Lo/Ro
+// defaults): front channels weighted 1.0, center and surround channels 0.7071 (-3 dB),
+// LFE dropped, and the whole equation scaled by a per-layout normalization gain
+// g = 1 / (sum of one output channel's weights) so that a full-scale mix cannot exceed
+// int16 range. The gain is folded into each weight (front g, center/surround
+// g * 0.7071), giving Q31 weights whose output row sums to at most 2^31 (1.0).
 //
-// The mix runs in two truncating mulhi() stages:
-//   stage 1:  mulhi(sample, weight_Q27) -> Q19 terms, summed in int32
-//             (4 guard bits of precision below the output LSB; the worst case
-//             of four weighted terms per output channel stays far inside int32)
-//   stage 2:  mulhi(sum_Q19, gain_Q28)  -> Q15 output
-// Note: the direct-copy paths add a half-LSB bias (TREMOR_PCM_ROUND) before
-// their >>TREMOR_PCM_SHIFT to round to nearest; mulhi truncates, so a downmix
-// can sit up to ~1 LSB below an exactly rounded fold. This is intentional;
-// rounding was scoped to the explicit shifts only.
-//
-// Mono and stereo sources have a single unity weight per output (g = 1), so
-// they keep the one-stage Q23 form whose truncation matches the native copy
-// exactly: mulhi(s, DMX_UNITY) == s >> TREMOR_PCM_SHIFT (both signs).
-constexpr int32_t DMX_UNITY = 1 << 23;    // 1.0    in Q23: mono/stereo passthrough
-constexpr int32_t DMX_W_UNITY = 1 << 27;  // 1.0    in Q27: front channels
-constexpr int32_t DMX_W_M3DB = 94906266;  // 0.7071 in Q27: center and surround channels
-constexpr int32_t DMX_G_3_4 = 157245850;  // 1/1.7071 in Q28 (-4.6 dB): 3/4-channel layouts
-constexpr int32_t DMX_G_5_6 = 111189606;  // 1/2.4142 in Q28 (-7.7 dB): 5/6-channel layouts
-constexpr int32_t DMX_G_7_8 = 86000611;   // 1/3.1213 in Q28 (-9.9 dB): 7/8-channel layouts
+// Tremor applies them to the floor-applied spectrum before the iMDCT (see
+// vorbis_synthesis_set_mix): the iMDCT, windowing and overlap-add are linear, so this
+// equals folding the decoded PCM, but only the output channels are transformed. The
+// mix accumulates in 64 bits and rounds once, and the result then takes the native
+// copy's round-to-nearest, so it lands within about half an LSB of the exact fold.
+constexpr ogg_int32_t SMX_HALF = 1 << 30;      // 0.5: 2-channel to mono
+constexpr ogg_int32_t SMX_ONE = 0x7FFFFFFF;    // ~1.0: >8-channel fallback
+constexpr ogg_int32_t SMX_F_3_4 = 1257966796;  // g = 1/1.7071 (fronts, 3/4 ch)
+constexpr ogg_int32_t SMX_S_3_4 = 889516852;   // g * 0.7071 (center/surround, 3/4 ch)
+constexpr ogg_int32_t SMX_F_5_6 = 889516852;   // g = 1/2.4142 (5/6 ch)
+constexpr ogg_int32_t SMX_S_5_6 = 628983398;   // g * 0.7071 (5/6 ch)
+constexpr ogg_int32_t SMX_F_7_8 = 688004885;   // g = 1/3.1213 (7/8 ch), 1 below floor
+constexpr ogg_int32_t SMX_S_7_8 = 486492921;   // g * 0.7071 (7/8 ch); row sums to 2^31
 
-// Signed multiply-high: the top 32 bits of a 32x32 product. Scales a full-precision
-// tremor sample (or partial sum) by a fixed-point coefficient, discarding low bits
-// only once (at the >>32). Lowers to a single MULSH on Xtensa. The result is
-// NOT clamped; callers accumulate in int32 so downmix sums don't saturate per-term.
-static inline ogg_int32_t mulhi(ogg_int32_t s, int32_t m) {
-    return static_cast<ogg_int32_t>((static_cast<int64_t>(s) * m) >> 32);
-}
-
-// Downmix the planar tremor PCM at sample index i to a stereo (lo, ro) pair, following
-// the Vorbis I channel order (spec section 4.3.9; note the center channel sits between
-// L and R, and the LFE is last). Weights and normalization follow ITU-R BS.775 (see the
-// coefficient block above). Outputs are in int16 (Q15) scale but unclamped (kept in
-// int32) so the caller can average to mono and/or saturate.
-static inline void downmix_stereo(ogg_int32_t** pcm, size_t i, uint8_t channels, ogg_int32_t& lo,
-                                  ogg_int32_t& ro) {
+// Fill w (out_channels rows of 8) with the smart-downmix matrix for a stream of
+// `channels` planes, following the Vorbis I channel order (spec section 4.3.9).
+// Returns the number of source planes the matrix reads. Mono is the half-sum of the
+// stereo rows, rounded down to keep the row sum at or below 1.0.
+static int build_spectral_mix(uint8_t channels, uint8_t out_channels, ogg_int32_t w[2][8]) {
+    ogg_int32_t l[8] = {0};
+    ogg_int32_t r[8] = {0};
+    int src = channels < 8 ? channels : 8;
     switch (channels) {
-        case 1:  // M
-            lo = ro = mulhi(pcm[0][i], DMX_UNITY);
+        case 3:  // L C R
+            l[0] = r[2] = SMX_F_3_4;
+            l[1] = r[1] = SMX_S_3_4;
             break;
-        case 2:  // L R
-            lo = mulhi(pcm[0][i], DMX_UNITY);
-            ro = mulhi(pcm[1][i], DMX_UNITY);
-            break;
-        case 3: {  // L C R
-            ogg_int32_t c = mulhi(pcm[1][i], DMX_W_M3DB);
-            lo = mulhi(mulhi(pcm[0][i], DMX_W_UNITY) + c, DMX_G_3_4);
-            ro = mulhi(mulhi(pcm[2][i], DMX_W_UNITY) + c, DMX_G_3_4);
-            break;
-        }
         case 4:  // FL FR RL RR
-            lo = mulhi(mulhi(pcm[0][i], DMX_W_UNITY) + mulhi(pcm[2][i], DMX_W_M3DB), DMX_G_3_4);
-            ro = mulhi(mulhi(pcm[1][i], DMX_W_UNITY) + mulhi(pcm[3][i], DMX_W_M3DB), DMX_G_3_4);
+            l[0] = r[1] = SMX_F_3_4;
+            l[2] = r[3] = SMX_S_3_4;
             break;
-        case 5: {  // FL C FR RL RR
-            ogg_int32_t c = mulhi(pcm[1][i], DMX_W_M3DB);
-            lo = mulhi(mulhi(pcm[0][i], DMX_W_UNITY) + c + mulhi(pcm[3][i], DMX_W_M3DB), DMX_G_5_6);
-            ro = mulhi(mulhi(pcm[2][i], DMX_W_UNITY) + c + mulhi(pcm[4][i], DMX_W_M3DB), DMX_G_5_6);
+        case 5:  // FL C FR RL RR
+        case 6:  // FL C FR RL RR LFE (LFE dropped)
+            l[0] = r[2] = SMX_F_5_6;
+            l[1] = r[1] = SMX_S_5_6;
+            l[3] = r[4] = SMX_S_5_6;
             break;
-        }
-        case 6: {  // FL C FR RL RR LFE  (LFE dropped)
-            ogg_int32_t c = mulhi(pcm[1][i], DMX_W_M3DB);
-            lo = mulhi(mulhi(pcm[0][i], DMX_W_UNITY) + c + mulhi(pcm[3][i], DMX_W_M3DB), DMX_G_5_6);
-            ro = mulhi(mulhi(pcm[2][i], DMX_W_UNITY) + c + mulhi(pcm[4][i], DMX_W_M3DB), DMX_G_5_6);
+        case 7:  // FL C FR SL SR BC LFE (LFE dropped, back center to both sides)
+            l[0] = r[2] = SMX_F_7_8;
+            l[1] = r[1] = SMX_S_7_8;
+            l[3] = r[4] = SMX_S_7_8;
+            l[5] = r[5] = SMX_S_7_8;
             break;
-        }
-        case 7: {  // FL C FR SL SR BC LFE  (LFE dropped; back center to both sides)
-            ogg_int32_t c = mulhi(pcm[1][i], DMX_W_M3DB);
-            ogg_int32_t rc = mulhi(pcm[5][i], DMX_W_M3DB);
-            lo = mulhi(mulhi(pcm[0][i], DMX_W_UNITY) + c + mulhi(pcm[3][i], DMX_W_M3DB) + rc,
-                       DMX_G_7_8);
-            ro = mulhi(mulhi(pcm[2][i], DMX_W_UNITY) + c + mulhi(pcm[4][i], DMX_W_M3DB) + rc,
-                       DMX_G_7_8);
+        case 8:  // FL C FR SL SR RL RR LFE (LFE dropped)
+            l[0] = r[2] = SMX_F_7_8;
+            l[1] = r[1] = SMX_S_7_8;
+            l[3] = r[4] = SMX_S_7_8;
+            l[5] = r[6] = SMX_S_7_8;
             break;
-        }
-        case 8: {  // FL C FR SL SR RL RR LFE  (LFE dropped)
-            ogg_int32_t c = mulhi(pcm[1][i], DMX_W_M3DB);
-            lo = mulhi(mulhi(pcm[0][i], DMX_W_UNITY) + c + mulhi(pcm[3][i], DMX_W_M3DB) +
-                           mulhi(pcm[5][i], DMX_W_M3DB),
-                       DMX_G_7_8);
-            ro = mulhi(mulhi(pcm[2][i], DMX_W_UNITY) + c + mulhi(pcm[4][i], DMX_W_M3DB) +
-                           mulhi(pcm[6][i], DMX_W_M3DB),
-                       DMX_G_7_8);
-            break;
-        }
-        default:  // >8 channels: best-effort, take the first two planes as-is
-            lo = mulhi(pcm[0][i], DMX_UNITY);
-            ro = mulhi(pcm[1][i], DMX_UNITY);
+        default:
+            // >8 channels: best-effort, the first two planes as-is. A 2-channel
+            // stream lands here too, but only for mono output, whose 0.5 weights are
+            // set below.
+            l[0] = SMX_ONE;
+            r[1] = SMX_ONE;
+            src = 2;
             break;
     }
+    for (int k = 0; k < 8; k++) {
+        if (out_channels == 1) {
+            w[0][k] = (channels == 2)
+                          ? (k < 2 ? SMX_HALF : 0)
+                          : static_cast<ogg_int32_t>((static_cast<int64_t>(l[k]) + r[k]) >> 1);
+        } else {
+            w[0][k] = l[k];
+            w[1][k] = r[k];
+        }
+    }
+    return src;
 }
 
 // Resolve a loudspeaker role to its source plane index for a stream with `channels`
@@ -782,8 +760,8 @@ OggVorbisResult OggVorbisDecoder::handle_setup_packet(const uint8_t* packet_data
     // allocates their mdctright overlap-tail buffers (their work[] plane is
     // still allocated - residue/coupling need it for every channel). The mask
     // is fixed before init so dropped channels' lap/overlap-add reconstruction
-    // costs nothing. Only selection mode narrows it; the downmix and native
-    // paths keep all planes (keep=nullptr).
+    // costs nothing. The smart downmix below narrows it too; only the native and
+    // upmix paths keep all planes (keep=nullptr).
     const int stream_channels = this->tremor_->vi.channels;
     // Vorbis channel count is a uint8_t, so a 256-bit (32-byte) mask covers it.
     unsigned char keep[VORBIS_KEEP_BYTES(256)] = {0};
@@ -798,11 +776,34 @@ OggVorbisResult OggVorbisDecoder::handle_setup_packet(const uint8_t* packet_data
         keep_mask = keep;
     }
 
+    // Spectral downmix: when folding to fewer channels, Tremor mixes the spectra
+    // into planes 0..out-1 before the iMDCT, so only those planes are kept
+    // (transformed, overlap-added and given an overlap tail).
+    const uint8_t out_channels = static_cast<uint8_t>(this->pcm_format_.num_channels());
+    const bool spectral_mix = this->sel_count_ == 0 && out_channels < stream_channels;
+    if (spectral_mix) {
+        for (uint8_t ch = 0; ch < out_channels; ch++) {
+            vorbis_keep_set(keep, ch);
+        }
+        keep_mask = keep;
+    }
+
     // Initialize DSP state from the fully parsed headers
     ret = vorbis_synthesis_init_ex(&this->tremor_->vd, &this->tremor_->vi, keep_mask,
                                    stream_channels);
     if (ret != 0) {
         return OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED;
+    }
+    if (spectral_mix) {
+        ogg_int32_t w[2][8] = {};
+        const int src = build_spectral_mix(static_cast<uint8_t>(stream_channels), out_channels, w);
+        // Cannot fail: out_channels is 1 or 2 and below the stream's channel count,
+        // src is at most 8, the keep mask above is exactly planes 0..out_channels-1,
+        // and every weight row sums to at most 1.0. A failure would be a broken
+        // internal invariant, not bad input, so it is reported as a decode failure.
+        if (vorbis_synthesis_set_mix(&this->tremor_->vd, out_channels, w, src) != 0) {
+            return OGG_VORBIS_DECODER_ERROR_DECODE_FAILED;
+        }
     }
     this->tremor_->dsp_initialized = true;
 
@@ -878,65 +879,10 @@ OggVorbisResult OggVorbisDecoder::handle_audio_packet(const uint8_t* packet_data
 namespace {
 // Samples per lapout strip. Tremor's readout is now per-channel and non-consuming
 // (vorbis_synthesis_lapout), so PCM is drained in fixed-size chunks instead of one
-// pointer grab for the whole packet. 64 keeps the per-channel stack strip (256
-// bytes) and the downmix path's 8-channel strip (2 KB worst case) small while
-// keeping the mdct_unroll_lap call count low.
+// pointer grab for the whole packet. 64 keeps the per-channel stack strip small
+// (256 bytes) while keeping the mdct_unroll_lap call count low.
 constexpr size_t LAPOUT_CHUNK = 64;
 }  // namespace
-
-// Downmix readout: reconstruct up to 8 source planes strip by strip and fold each
-// strip to mono or stereo. Kept out of output_pcm as a noinline
-// function because the 8-plane strip array is by far the largest object on the
-// decode stack: stack frames are sized at compile time for the worst branch, so
-// inlined it would be reserved for every stream, including mono/native ones that
-// never take this path. Called once per decode() call, so the call cost is noise.
-__attribute__((noinline)) static void output_downmix(vorbis_dsp_state* vd, int16_t* pcm_output,
-                                                     size_t num_samples, uint8_t stream_channels,
-                                                     uint8_t output_channels) {
-    size_t samples_done = 0;
-    while (samples_done < num_samples) {
-        const size_t chunk = (num_samples - samples_done < LAPOUT_CHUNK)
-                                 ? (num_samples - samples_done)
-                                 : LAPOUT_CHUNK;
-        int16_t* out_chunk = pcm_output + samples_done * output_channels;
-
-        // downmix_stereo only ever reads plane indices 0-7 (channels 1-8
-        // explicitly, >8 falls back to just planes 0 and 1), so an 8-wide stack
-        // strip covers every stream_channels value; worst case is
-        // 8 * LAPOUT_CHUNK * sizeof(ogg_int32_t) = 2 KB.
-        ogg_int32_t strips[8][LAPOUT_CHUNK];
-        ogg_int32_t* strip_ptrs[8];
-        const uint8_t lap_channels = stream_channels < 8 ? stream_channels : 8;
-        for (uint8_t ch = 0; ch < lap_channels; ch++) {
-            vorbis_synthesis_lapout(vd, ch, strips[ch], static_cast<int>(chunk));
-            strip_ptrs[ch] = strips[ch];
-        }
-
-        if (output_channels == 1) {
-            // Downmix to mono: the half-sum of the full-precision stereo fold (see
-            // downmix_stereo). The +1 before the >>1 (the averaging divide) rounds
-            // to nearest.
-            unrolled_for(chunk, [&](size_t i) {
-                ogg_int32_t lo = 0, ro = 0;
-                downmix_stereo(strip_ptrs, i, stream_channels, lo, ro);
-                out_chunk[i] = clip_to_16((lo + ro + 1) >> 1);
-            });
-        } else {
-            // Downmix to stereo: write the (lo, ro) fold directly. output_channels
-            // is guaranteed to be 2 here.
-            unrolled_for(chunk, [&](size_t i) {
-                ogg_int32_t lo = 0, ro = 0;
-                downmix_stereo(strip_ptrs, i, stream_channels, lo, ro);
-                out_chunk[i * 2] = clip_to_16(lo);
-                out_chunk[i * 2 + 1] = clip_to_16(ro);
-            });
-        }
-
-        // Advance the readout window past this chunk before reconstructing the next.
-        vorbis_synthesis_read(vd, static_cast<int>(chunk));
-        samples_done += chunk;
-    }
-}
 
 OggVorbisResult OggVorbisDecoder::output_pcm(uint8_t* output, size_t output_size_bytes,
                                              size_t& bytes_written) {
@@ -958,49 +904,51 @@ OggVorbisResult OggVorbisDecoder::output_pcm(uint8_t* output, size_t output_size
     // the same math the old whole-packet-plane path used.
     int16_t* pcm_output = reinterpret_cast<int16_t*>(output);
 
-    if (this->sel_count_ == 0 && output_channels != stream_channels) {
-        // Downmix to mono or stereo, in a separate stack frame (see output_downmix).
-        output_downmix(&this->tremor_->vd, pcm_output, num_samples, stream_channels,
-                       output_channels);
-    } else {
-        size_t samples_done = 0;
-        while (samples_done < num_samples) {
-            const size_t chunk = (num_samples - samples_done < LAPOUT_CHUNK)
-                                     ? (num_samples - samples_done)
-                                     : LAPOUT_CHUNK;
-            int16_t* out_chunk = pcm_output + samples_done * output_channels;
-            ogg_int32_t strip[LAPOUT_CHUNK];
+    size_t samples_done = 0;
+    while (samples_done < num_samples) {
+        const size_t chunk = (num_samples - samples_done < LAPOUT_CHUNK)
+                                 ? (num_samples - samples_done)
+                                 : LAPOUT_CHUNK;
+        int16_t* out_chunk = pcm_output + samples_done * output_channels;
+        ogg_int32_t strip[LAPOUT_CHUNK];
 
-            if (this->sel_count_ > 0) {
-                // Raw channel selection: each output channel copies one source plane
-                // at unity (no mixing), or emits silence if that role is absent from
-                // the file's layout. sel_count_ <= 8, so output_channels <= 8 here.
-                for (uint8_t ch = 0; ch < output_channels; ch++) {
-                    const int plane = role_to_plane(this->sel_[ch], stream_channels);
-                    if (plane < 0) {
-                        // Role absent from this layout: emit silence for the channel.
-                        for (size_t i = 0; i < chunk; i++) {
-                            out_chunk[i * output_channels + ch] = 0;
-                        }
-                    } else {
-                        vorbis_synthesis_lapout(&this->tremor_->vd, plane, strip,
-                                                static_cast<int>(chunk));
-                        emit_plane(strip, out_chunk, chunk, output_channels, ch);
+        if (this->sel_count_ > 0) {
+            // Raw channel selection: each output channel copies one source plane
+            // at unity (no mixing), or emits silence if that role is absent from
+            // the file's layout. sel_count_ <= 8, so output_channels <= 8 here.
+            for (uint8_t ch = 0; ch < output_channels; ch++) {
+                const int plane = role_to_plane(this->sel_[ch], stream_channels);
+                if (plane < 0) {
+                    // Role absent from this layout: emit silence for the channel.
+                    for (size_t i = 0; i < chunk; i++) {
+                        out_chunk[i * output_channels + ch] = 0;
                     }
-                }
-            } else {
-                // Native copy: the output layout matches the stream, so each output
-                // channel is one source plane at unity.
-                for (uint8_t ch = 0; ch < output_channels; ch++) {
-                    vorbis_synthesis_lapout(&this->tremor_->vd, ch, strip, static_cast<int>(chunk));
+                } else {
+                    vorbis_synthesis_lapout(&this->tremor_->vd, plane, strip,
+                                            static_cast<int>(chunk));
                     emit_plane(strip, out_chunk, chunk, output_channels, ch);
                 }
             }
-
-            // Advance the readout window past this chunk before reconstructing the next.
-            vorbis_synthesis_read(&this->tremor_->vd, static_cast<int>(chunk));
-            samples_done += chunk;
+        } else if (output_channels > stream_channels) {
+            // Upmix: a mono source requested as stereo. Reconstruct the one plane
+            // and copy it to both output channels.
+            vorbis_synthesis_lapout(&this->tremor_->vd, 0, strip, static_cast<int>(chunk));
+            for (uint8_t ch = 0; ch < output_channels; ch++) {
+                emit_plane(strip, out_chunk, chunk, output_channels, ch);
+            }
+        } else {
+            // Native copy or smart downmix: each output channel is one plane at
+            // unity. For a downmix, Tremor has already folded the sources into
+            // planes 0..output_channels-1 before the iMDCT (vorbis_synthesis_set_mix).
+            for (uint8_t ch = 0; ch < output_channels; ch++) {
+                vorbis_synthesis_lapout(&this->tremor_->vd, ch, strip, static_cast<int>(chunk));
+                emit_plane(strip, out_chunk, chunk, output_channels, ch);
+            }
         }
+
+        // Advance the readout window past this chunk before reconstructing the next.
+        vorbis_synthesis_read(&this->tremor_->vd, static_cast<int>(chunk));
+        samples_done += chunk;
     }
 
     // Note: start-priming and end-of-stream granule trimming are handled inside
