@@ -39,6 +39,9 @@ function(tremor_configure_esp_idf COMPONENT_LIB COMPONENT_DIR)
         "${COMPONENT_DIR}/src"
     )
 
+    # Keep Tremor's symbols from clashing with other copies in the same firmware
+    tremor_use_symbol_prefix(${COMPONENT_LIB} ${COMPONENT_DIR})
+
     # Configure memory allocation based on Kconfig options
     _tremor_configure_memory_allocation(${COMPONENT_LIB})
 

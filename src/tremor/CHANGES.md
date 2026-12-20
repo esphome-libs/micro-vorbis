@@ -17,7 +17,7 @@ there is no patch or staging step.
 | Tremor master, modified | `block.{c,h}`, `synthesis.c`, `info.c`, `mapping0.c`, `res012.c`, `floor0.c`, `floor1.c`, `window.{c,h}`, `backends.h`, `codec_internal.h`, `ivorbiscodec.h`, `misc.h`, `os.h`, `asm_arm.h`, `mdct.h` |
 | Tremor lowmem, modified | `codebook.{c,h}` (single-step codebook unpack, compact decode tables), `mdct.c` (half-block backward transform, readout-time overlap-add) |
 | libogg, decode-only subset | `bitwise.c`, `ogg/ogg.h`, `ogg/os_types.h` |
-| Fork-only | `custom_allocator.h`, this file |
+| Fork-only | `custom_allocator.h`, `symbol_prefix.h`, this file |
 | Dropped | `sharedbook.c` (obsoleted by the lowmem codebook design), `config_types.h` (unused), master's `ivorbisfile.*`/`vorbisfile.c` (Ogg framing is handled by micro-ogg-demuxer) |
 
 Master supplies the file layout, the backend vtable dispatch
@@ -501,6 +501,9 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 
 ## Portability and Housekeeping
 
+- **`symbol_prefix.h`**: force-included by the build; renames every external
+  symbol to `mvorbis_*` so the decoder links beside other Tremor or libogg
+  copies. Names elsewhere in this document are the unprefixed source names.
 - **`os.h`**: includes `custom_allocator.h`; defines the host fallback for
   `_ogg_codebook_malloc`; keeps the
   `HAVE_CONFIG_H`-guarded `#include "config.h"`. Its `STIN` ladder
@@ -611,6 +614,7 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 | File | State |
 | --- | --- |
 | `bitwise.c`, `ogg/ogg.h`, `ogg/os_types.h` | New, from libogg: decode-only subset; Xtensa funnel-shift fast path in `bitwise.c` |
+| `symbol_prefix.h` | New: `mvorbis_` prefix for external symbols |
 | `custom_allocator.h` | New: PSRAM-aware allocator overrides and codebook placement policy |
 | `CHANGES.md` | New: this document |
 | `COPYING` | Upstream license text; header gains Tremor and libogg attribution lines |

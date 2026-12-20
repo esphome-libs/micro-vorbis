@@ -1,0 +1,71 @@
+/* Prefixes every external symbol of the Tremor fork with mvorbis_.
+ *
+ * Other decoders built from Tremor or libogg (Espressif's esp_audio_codec, for
+ * one) export the same names, and a firmware holding both would not link. The
+ * build force-includes this file, so the sources keep their upstream names.
+ *
+ * A new non-static function or table in src/tremor/ needs a line here; the
+ * symbol_prefix test fails without it.
+ */
+#ifndef MICRO_VORBIS_SYMBOL_PREFIX_H
+#define MICRO_VORBIS_SYMBOL_PREFIX_H
+
+#define _floor_P mvorbis__floor_P
+#define _ilog mvorbis__ilog
+#define _mapping_P mvorbis__mapping_P
+#define _residue_P mvorbis__residue_P
+#define _vorbis_book_alloc mvorbis__vorbis_book_alloc
+#define _vorbis_book_calloc mvorbis__vorbis_book_calloc
+#define _vorbis_info_alloc mvorbis__vorbis_info_alloc
+#define _vorbis_info_calloc mvorbis__vorbis_info_calloc
+#define _vorbis_window mvorbis__vorbis_window
+#define floor0_exportbundle mvorbis_floor0_exportbundle
+#define floor1_exportbundle mvorbis_floor1_exportbundle
+#define mapping0_exportbundle mvorbis_mapping0_exportbundle
+#define mdct_backward mvorbis_mdct_backward
+#define mdct_shift_right mvorbis_mdct_shift_right
+#define mdct_unroll_lap mvorbis_mdct_unroll_lap
+#define oggpack_adv mvorbis_oggpack_adv
+#define oggpack_bytes mvorbis_oggpack_bytes
+#define oggpack_look mvorbis_oggpack_look
+#define oggpack_read mvorbis_oggpack_read
+#define oggpack_readinit mvorbis_oggpack_readinit
+#define res0_free_info mvorbis_res0_free_info
+#define res0_free_look mvorbis_res0_free_look
+#define res0_inverse mvorbis_res0_inverse
+#define res0_look mvorbis_res0_look
+#define res0_unpack mvorbis_res0_unpack
+#define res1_inverse mvorbis_res1_inverse
+#define res2_inverse mvorbis_res2_inverse
+#define residue0_exportbundle mvorbis_residue0_exportbundle
+#define residue1_exportbundle mvorbis_residue1_exportbundle
+#define residue2_exportbundle mvorbis_residue2_exportbundle
+#define vorbis_block_clear mvorbis_vorbis_block_clear
+#define vorbis_block_clear_retain mvorbis_vorbis_block_clear_retain
+#define vorbis_block_init mvorbis_vorbis_block_init
+#define vorbis_book_clear mvorbis_vorbis_book_clear
+#define vorbis_book_decode mvorbis_vorbis_book_decode
+#define vorbis_book_decodev_add mvorbis_vorbis_book_decodev_add
+#define vorbis_book_decodev_set mvorbis_vorbis_book_decodev_set
+#define vorbis_book_decodevs_add mvorbis_vorbis_book_decodevs_add
+#define vorbis_book_decodevv_add mvorbis_vorbis_book_decodevv_add
+#define vorbis_book_unpack mvorbis_vorbis_book_unpack
+#define vorbis_dsp_clear mvorbis_vorbis_dsp_clear
+#define vorbis_dsp_clear_retain mvorbis_vorbis_dsp_clear_retain
+#define vorbis_info_clear mvorbis_vorbis_info_clear
+#define vorbis_info_clear_retain mvorbis_vorbis_info_clear_retain
+#define vorbis_info_init mvorbis_vorbis_info_init
+#define vorbis_info_lend_scratch mvorbis_vorbis_info_lend_scratch
+#define vorbis_packet_blocksize mvorbis_vorbis_packet_blocksize
+#define vorbis_synthesis mvorbis_vorbis_synthesis
+#define vorbis_synthesis_blockin mvorbis_vorbis_synthesis_blockin
+#define vorbis_synthesis_headerin mvorbis_vorbis_synthesis_headerin
+#define vorbis_synthesis_init_ex mvorbis_vorbis_synthesis_init_ex
+#define vorbis_synthesis_lapout mvorbis_vorbis_synthesis_lapout
+#define vorbis_synthesis_pcmavail mvorbis_vorbis_synthesis_pcmavail
+#define vorbis_synthesis_read mvorbis_vorbis_synthesis_read
+#define vorbis_synthesis_restart mvorbis_vorbis_synthesis_restart
+#define vorbis_synthesis_set_mix mvorbis_vorbis_synthesis_set_mix
+#define vorbis_synthesis_trackonly mvorbis_vorbis_synthesis_trackonly
+
+#endif /* MICRO_VORBIS_SYMBOL_PREFIX_H */
