@@ -74,7 +74,8 @@ EXCLUDE_DIRS = ["src/tremor", "lib/micro-ogg-demuxer"]
 EXCLUDE_BASENAMES = []
 
 # Headers the engine must not report (suffix regexes for --ignore-headers).
-IGNORE_HEADERS = ["sdkconfig.h", "stdlib.h", "_abort.h", "_endian.h"]
+# symbol_prefix.h is force-included by the build, never by a source file.
+IGNORE_HEADERS = ["sdkconfig.h", "stdlib.h", "_abort.h", "_endian.h", "symbol_prefix.h"]
 
 # Project include roots appended to every invocation. Files without a
 # compile-db entry (headers, ESP-only sources, tests the build didn't compile)

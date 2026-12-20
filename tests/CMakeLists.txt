@@ -43,6 +43,7 @@ target_link_libraries(test_ogg_vorbis_decoder PRIVATE micro_vorbis)
 # C-style casts out of the warnings below.
 target_include_directories(test_ogg_vorbis_decoder SYSTEM PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../src/tremor)
+tremor_use_symbol_prefix(test_ogg_vorbis_decoder ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_compile_options(test_ogg_vorbis_decoder PRIVATE
     -Wall
     -Wextra
@@ -89,6 +90,12 @@ foreach(fixture
 endforeach()
 
 enable_testing()
+
+# Every external symbol Tremor defines must carry the prefix from
+# src/tremor/symbol_prefix.h
+add_test(NAME symbol_prefix
+         COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DLIBRARY=$<TARGET_FILE:micro_vorbis>
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/check_symbol_prefix.cmake)
 
 set(DECODER_TESTS
     pcm_format_contract

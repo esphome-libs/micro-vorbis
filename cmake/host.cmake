@@ -42,6 +42,9 @@ function(tremor_configure_host TARGET SOURCE_DIR)
         ${SOURCE_DIR}/src
     )
 
+    # Keep Tremor's symbols from clashing with other copies in the same binary
+    tremor_use_symbol_prefix(${TARGET} ${SOURCE_DIR})
+
     # Set language standards: C++14 for the wrapper sources, C11 for the
     # forked tremor C sources (otherwise they build at the compiler default).
     set_target_properties(${TARGET} PROPERTIES

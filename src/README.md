@@ -29,6 +29,7 @@ The decode core is a fork of [Tremor](https://gitlab.xiph.org/xiph/tremor) (`lib
 - `res012.c` - Residue decode (all three residue types)
 - `mdct.c`, `window.c` (+ `*_lookup.h`) - Inverse MDCT and window overlap
 - `registry.{c,h}`, `backends.h`, `codec_internal.h` - Backend vtables and internal codec-setup structures
+- `symbol_prefix.h` - Renames every external Tremor symbol (see [Symbol Prefix](#symbol-prefix))
 - `custom_allocator.h` - ESP-IDF `heap_caps_*` allocator overrides with Kconfig placement policies
 - `os.h`, `misc.h` - Toolchain glue and fixed-point math primitives
 
@@ -75,6 +76,10 @@ Tremor reconstructs 32-bit PCM in s7.24 fixed point (full scale ±1.0 = ±2^24, 
 ## Tremor Fork Changes
 
 Summary of the fork's changes relative to upstream; [tremor/CHANGES.md](tremor/CHANGES.md) has the complete file-by-file accounting.
+
+### Symbol Prefix
+
+Other decoders built from Tremor or libogg, such as Espressif's `esp_audio_codec`, export the same names, and a firmware holding both would not link. The build force-includes `symbol_prefix.h`, which renames every external Tremor symbol to `mvorbis_*`. The sources keep their upstream names, so upstream fixes still apply cleanly; map files and backtraces show the prefixed ones. Code that calls Tremor's C API directly, such as the unit tests, needs the same include (`tremor_use_symbol_prefix()` in `cmake/functions.cmake`). The `symbol_prefix` test fails on a symbol missing from the header.
 
 ### Lowmem Codebook Subsystem
 
