@@ -237,7 +237,7 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 - **`mdct_unroll_lap`** reconstructs, windows, and overlap-adds the current
   half-transform against the previous block's saved tail, writing
   `[start,end)` samples of the frame at the given stride. It runs once per
-  readout chunk from `vorbis_synthesis_lapout()`, so a read split across calls
+  channel and output call from `vorbis_synthesis_lapout()`, so a read split across calls
   reconstructs each sample once, at any `[start,end)` within the frame.
 - **Two fixes relative to lowmem** (`mdct.c`):
   - `mdct_unroll_lap`'s cross-lap for the negated-mirror region computes
@@ -266,10 +266,10 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   GCC then emits Xtensa zero-overhead loops, and the freed register keeps
   the unbiased cross products from spilling in `presymmetry`. Output is
   bit-identical.
-- **Raw fixed-point readout**: `mdct_unroll_lap` emits s7.24 `int32` samples
-  instead of lowmem's `CLIP_TO_15` 16-bit output. Rounding and clipping live
-  in the wrapper (`clip_to_16()` in `ogg_vorbis_decoder.cpp`), which needs
-  the extra precision to round-to-nearest.
+- **Rounded 16-bit readout**: `mdct_unroll_lap` writes 16-bit samples as
+  lowmem's does, but `pcm16()` rounds to nearest where `CLIP_TO_15(x>>9)`
+  floors. Its loops are counted and the clip is plain compares, so GCC can
+  emit Xtensa zero-overhead loops.
 - **`work`/`mdctright` buffers** (`ivorbiscodec.h`, `block.c`, `mapping0.c`,
   `synthesis.c`): `vorbis_dsp_state::work[i]` is a `blocksizes[1]/2` `int32`
   plane per channel that `mapping0_inverse` writes the floor-applied spectrum
@@ -284,8 +284,9 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   reconstructs one channel into a caller-supplied buffer without consuming.
   `vorbis_synthesis_read()` is the only consuming call. This split is the
   fork's; master has `vorbis_synthesis_pcmout` (plane passback), lowmem has
-  `vorbis_dsp_pcmout` (count-and-write in one call). The wrapper strip-mines
-  readout in fixed 64-sample chunks (`LAPOUT_CHUNK`).
+  `vorbis_dsp_pcmout` (count-and-write in one call). The `stride` argument
+  lets the wrapper have each channel written straight into its interleaved
+  output.
 - **`mdct_shift_right` placement** (`synthesis.c`): `_vorbis_synthesis1`
   calls it for each kept channel after every header-parse `OV_EBADPACKET`
   check has passed and before the mapping inverse overwrites `vd->work[]`,
@@ -641,7 +642,7 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 | `codebook.h` | Lowmem's, apart from the include path and `vorbis_book_unpack`'s `vorbis_info *` parameter (for the unpack scratch), the `packed_*` fields, and `RESIDUE_POINT` |
 | `codebook.c` | Lowmem's design plus the hardening, performance, and UB changes above; unpack scratch in `vorbis_info::book_scratch`; codebook tables from the book heap |
 | `codec_internal.h` | Master's, with a single heap `codebook *book_param`, the eight setup tables as right-sized pointers under `VI_SETUP_MAX`, and the setup-heap allocator declarations |
-| `mdct.c` | Lowmem's half-block transform plus `mdct_shift_right`/`mdct_unroll_lap`; two fixes vs lowmem; raw s7.24 output; `const LOOKUP_T *` table pointers |
+| `mdct.c` | Lowmem's half-block transform plus `mdct_shift_right`/`mdct_unroll_lap`; two fixes vs lowmem; rounded 16-bit output; `const LOOKUP_T *` table pointers |
 | `mdct.h` | In-place `mdct_backward` signature; no `mdct_forward`; declares `mdct_shift_right`/`mdct_unroll_lap` |
 | `block.{c,h}` | Block arena and DSP setup arena with their sizing functions; `ARENA_STACK`; `vorbis_synthesis_init_ex`; `pcmavail`/`lapout`/`read` readout; bookkeeping-only `blockin` with hardened granule trim; `work`/`mdctright` allocation; `vorbis_synthesis_set_mix`; `_clear_retain` variants; `_vds_init` drops a lent codebook scratch |
 | `synthesis.c` | Master's, plus the `mode >= ci->modes` guards in `_vorbis_synthesis1` and `vorbis_packet_blocksize`, the `ilog(modes - 1)` mode-field width in `vorbis_packet_blocksize`, and the kept-channel `mdct_shift_right` loop in `_vorbis_synthesis1` |

@@ -854,7 +854,7 @@ static bool check_multichannel_fold(int out_channels) {
             // inside int16 range; the normalization gain guarantees that for
             // in-range planes, but keep the guard so a future weight change
             // fails here explicitly, not as a bogus mismatch against the
-            // decoder's clip_to_16()'d output.
+            // decoder's clipped output.
             CHECK(std::abs(exp_l) < INT16_MAX);
             CHECK(std::abs(exp_r) < INT16_MAX);
             if (out_channels == 1) {

@@ -47,7 +47,7 @@ STATE_EXPECT_IDENTIFICATION ──→ STATE_EXPECT_COMMENT ──→ STATE_STREA
 - **STATE_EXPECT_COMMENT**: Waits for the comment header. On the first decode call that supplies comment-packet data, the magic accumulator is reset and the state advances to STATE_STREAMING_COMMENT
 - **STATE_STREAMING_COMMENT**: The comment packet (which can carry arbitrarily large embedded data, e.g. cover art) is streamed past via the demuxer's `get_next_data()` without ever buffering it. Only the 7-byte magic is accumulated for validation; a 16-byte synthetic empty comment packet is then fed to Tremor to satisfy its header-ordering check
 - **STATE_EXPECT_SETUP**: Feeds the setup header to Tremor, builds the channel-keep mask when raw selection or a smart downmix is active, initializes the DSP state and block, and hands a downmix's weight matrix to Tremor (`vorbis_synthesis_set_mix()`). Returns `STREAM_INFO_READY`
-- **STATE_DECODING**: Each audio packet runs `vorbis_synthesis()`, then `vorbis_synthesis_blockin()`, then drains PCM via `vorbis_synthesis_pcmavail()`/`vorbis_synthesis_lapout()` in fixed-size chunks, and the wrapper converts each chunk from fixed-point to interleaved `int16_t`
+- **STATE_DECODING**: Each audio packet runs `vorbis_synthesis()`, then `vorbis_synthesis_blockin()`, then writes PCM via `vorbis_synthesis_pcmavail()`/`vorbis_synthesis_lapout()` straight into the caller's interleaved `int16_t` buffer
 
 All resource allocation is deferred to `decode()` (demuxer buffers on the first call, Tremor state during header processing), so construction never fails; an allocation failure surfaces as `ERROR_ALLOCATION_FAILED` and is recovered with `reset()`. `reset()` keeps the demuxer buffer and the block and DSP arena allocations (`vorbis_block_clear_retain`/`vorbis_dsp_clear_retain`); the next stream's init reuses an arena that is large enough and replaces a smaller one, so the arenas track the largest stream seen until the decoder is destroyed. `vorbis_info_clear_retain` keeps the setup heaps that hold the parsed setup structs and codebook tables, and the size of the codebook unpack scratch. A heap whose stream fit its chunk keeps that chunk; one that overflowed into extra blocks is replaced, at the next stream's first allocation, by one chunk the size of everything that stream used. The codebook unpack scratch borrows the kept DSP arena (`vorbis_info_lend_scratch`), which is idle until `vorbis_synthesis_init_ex()` runs after the setup header; only when that is too small (or absent, on a decoder's first stream) is a heap scratch allocated, once, at the size kept from earlier streams. So a stream that fits what is kept, with codebooks that fit the lent arena, makes no setup allocations; a stream decoded repeatedly gets there on its third decode (the first allocates individual blocks, the second the merged chunks). Decoding itself allocates only for codebooks with more than 32 dimensions, which no known encoder produces: `vorbis_book_decodev*` then takes a short-lived heap vector per call instead of its 32-value stack buffer. Only a stream that reached audio decoding sizes what is kept: `decode()` flags a stream that fails before then, or any `ERROR_ALLOCATION_FAILED`, and the following `reset()` frees everything Tremor holds instead (the plain `_clear` calls), so a crafted header can't pin memory and recovery starts from a fresh decoder's memory. Output is written on demand, so a call writes `min(pending frames, whole frames that fit)` and leaves the rest of the packet in Tremor's readout window (`out_begin`/`out_end`); the next calls write it first, without reading input, and `get_pending_bytes()` reads its size from that window. Pending output never depends on the packet's bytes, which may point into a previous call's input: `vorbis_synthesis()` has already decoded the packet into `vd->work`. Start priming and end-of-stream granule trimming happen inside Tremor; the wrapper keeps no granule bookkeeping.
 
@@ -55,23 +55,22 @@ All resource allocation is deferred to `decode()` (demuxer buffers on the first 
 
 ```text
 packet ──→ vorbis_synthesis ──────→ vorbis_synthesis_blockin ──→ vorbis_synthesis_lapout
-           (block arena reset,       (bookkeeping only: lW/W,      (per readout chunk:
+           (block arena reset,       (bookkeeping only: lW/W,      (per channel and call:
             mode/window select,       granulepos/sample_count,      mdct_unroll_lap windows
             mapping0_inverse:         opens the out_begin/          and overlap-adds
             floor ─ residue ─         out_end readout window)       vd->work against the
             coupling ─ half-block                                   saved vd->mdctright
-            iMDCT into vd->work)                                    tail, s7.24 fixed point)
+            iMDCT into vd->work)                                    tail, rounded to int16)
 ```
 
 ## Output Conversion
 
-Tremor reconstructs 32-bit PCM in s7.24 fixed point (full scale ±1.0 = ±2^24, so `>> 9` lands in int16 range) on demand via `vorbis_synthesis_lapout()`; the wrapper pulls each channel's samples in fixed-size strips (`LAPOUT_CHUNK`, 64 samples) rather than grabbing a whole-packet plane pointer, and produces interleaved 16-bit PCM in `output_pcm()`:
+`output_pcm()` calls `vorbis_synthesis_lapout()` once per output channel. That reconstructs the plane in s7.24 fixed point (full scale ±1.0 = ±2^24, so `>> 9` lands in int16 range), adds a half-LSB bias before the shift so it rounds to nearest, saturates, and writes each sample to its place in the interleaved output:
 
-- **Native copy** (output channels == stream channels, or a smart downmix): per-plane 4-sample unrolled loop; adds a half-LSB bias before the truncating `>> 9` so conversion rounds to nearest, then saturates with `clip_to_16()`
+- **Native copy** (output channels == stream channels, or a smart downmix): one `vorbis_synthesis_lapout()` call per plane, writing to its output channel
 - **Smart downmix** (constructor `channels` = 1 or 2, fewer than the stream has): mixed inside Tremor, before the iMDCT, so the wrapper only copies the output planes. `build_spectral_mix()` builds the matrix for any 2-8 channel Vorbis layout (spec channel order, section 4.3.9) per ITU-R BS.775: fronts weighted 1.0, center/surround 0.7071 (-3 dB), LFE dropped, and a per-layout normalization gain `1/(sum of one output's weights)` folded into each Q31 weight so a full-scale mix cannot clip. Mono is the half-sum of the stereo rows; streams over 8 channels fall back to their first two planes. Tremor's `mapping0_spectral_mix()` applies the weights to the floor-applied spectra, accumulating in 64 bits and rounding once, and writes the result into planes 0..out-1, the only planes it then transforms and overlap-adds (see "Spectral downmix" below)
-- **Upmix** (a mono stream with `channels` = 2): the single plane is reconstructed once and written to both output channels
+- **Upmix** (a mono stream with `channels` = 2): the single plane is reconstructed once into the left channel and copied to the right
 - **Raw channel selection** (role-array constructor): each output channel copies exactly one source plane at unity gain via `role_to_plane()`, emitting silence for roles absent from the file's layout. Selection also feeds a channel-keep mask into Tremor so unkept planes are never synthesized or allocated (see below)
-- **16-bit saturation** (`clip_to_16()`): uses the `clamps` instruction on Xtensa targets (single-cycle), a compare/branch fallback elsewhere
 
 ## Tremor Fork Changes
 
@@ -93,9 +92,9 @@ Upstream master unpacks codebooks in two steps: a heap `static_codebook` first, 
 
 Upstream master's backward MDCT produces a full block directly, and synthesis holds two full-block PCM copies (`vb->pcm` in the block arena, `v->pcm[i]` history in the DSP arena) for overlap-add. The fork instead uses the lowmem branch's half-block transform and buffer scheme, because persistent PCM state is the other dominant piece of long-lived decoder RAM:
 
-- `mdct_backward` transforms `n/2` values in place; the final deinterleave, windowing, and overlap-add are deferred to `mdct_unroll_lap()`, run once per readout chunk instead of once per decoded block
+- `mdct_backward` transforms `n/2` values in place; the final deinterleave, windowing, and overlap-add are deferred to `mdct_unroll_lap()`, run at readout instead of once per decoded block
 - Persistent state per kept channel drops to `work[i]` (`blocksizes[1]/2` int32s, all channels - residue/coupling touch every channel) plus `mdctright[i]` (`blocksizes[1]/4` int32s, kept channels only): `3/4 * blocksizes[1]` versus the old `2 * blocksizes[1]`, e.g. 6 KB vs 16 KB per channel at blocksize 2048
-- `vorbis_synthesis_pcmout` (plane passback) is replaced by `vorbis_synthesis_pcmavail`/`_lapout` (non-consuming, per-channel, reconstructs on demand); the wrapper strip-mines readout instead of grabbing a whole-packet plane pointer
+- `vorbis_synthesis_pcmout` (plane passback) is replaced by `vorbis_synthesis_pcmavail`/`_lapout` (non-consuming, per-channel, reconstructs on demand); the wrapper has each channel written straight into its interleaved output
 - Two upstream-lowmem bugs were fixed while porting: a truncation-order bug in the cross-lap window/overlap-add, and an off-by-one in the MDCT's last cross-product that corrupted every 4th sample of blocksize-8192 streams (see [tremor/CHANGES.md](tremor/CHANGES.md))
 
 ### Memory Architecture
@@ -136,14 +135,13 @@ The lowmem branch trusts the bitstream in places where a crafted setup packet ca
 
 ### Portability and Housekeeping
 
-`<math.h>` and float helpers dropped; `ogg/os_types.h`'s legacy-compiler ladder replaced with `<stdint.h>`; `CLIP_TO_15` removed (saturation lives in the wrapper); const-correctness restored on the `LOOKUP_T` tables.
+`<math.h>` and float helpers dropped; `ogg/os_types.h`'s legacy-compiler ladder replaced with `<stdint.h>`; `CLIP_TO_15` removed (`pcm16()` in `mdct.c` rounds and saturates); const-correctness restored on the `LOOKUP_T` tables.
 
 ## Xtensa Optimizations
 
 Built on Xtensa targets (ESP32 / ESP32-S2 / ESP32-S3). The assembly paths are guarded by the compiler-defined `#ifdef __XTENSA__`:
 
 - **Funnel-shift bit reads** (`tremor/bitwise.c`, `tremor/codebook.c`): `oggpack_read`, `oggpack_look`, and the residue path's `_packed_look` use two aligned 32-bit loads plus the `SRC` funnel-shift instruction, in `bitwise.c` on the fast path (`endbyte < storage - 7`), replacing upstream's cascading if-chain of byte loads. The `- 7` margin (vs the scalar path's `- 4`) keeps the fast path's read of up to `ptr + 7` within `storage - 1`
-- **Saturating clip** (`ogg_vorbis_decoder.cpp`): `clip_to_16()` uses the `clamps` instruction for single-cycle 16-bit saturation
 
 ## References
 

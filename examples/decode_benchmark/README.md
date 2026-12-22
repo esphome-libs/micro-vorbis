@@ -232,5 +232,5 @@ With 4 concurrent decode tasks the decoder footprint is roughly 4x the single-st
 
 - **Integer-only decoding**: Tremor uses fixed-point math exclusively. No floating-point option available.
 - **PSRAM configuration**: The component overrides Tremor's allocation macros (see `src/tremor/custom_allocator.h`) with `heap_caps`-based functions, so memory placement is explicit and set by Kconfig rather than the libc malloc heap. With PSRAM enabled, decoder state defaults to PSRAM; codebook tables, which are hit with random access in the decode hot path, default to faster internal RAM. This example enables PSRAM with `CONFIG_SPIRAM_USE_CAPS_ALLOC=y`, which keeps PSRAM out of the regular malloc heap and reachable only through `heap_caps`.
-- **Xtensa optimizations**: Uses `clamps` instruction for sample clipping on ESP32/ESP32-S2/ESP32-S3. Enabled automatically on Xtensa targets (compile-time `#ifdef __XTENSA__`).
+- **Xtensa optimizations**: Uses funnel-shift bit reads on ESP32/ESP32-S2/ESP32-S3. Enabled automatically on Xtensa targets (compile-time `#ifdef __XTENSA__`).
 - **Decoder-only**: Tremor is a decoder library only. No encoder equivalent exists.

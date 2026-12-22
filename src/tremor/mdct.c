@@ -465,41 +465,48 @@ void mdct_shift_right(int n, DATA_TYPE *in, DATA_TYPE *right){
     right[i]=in[i<<1];
 }
 
-/* reconstruction + window + overlap-add. Emits raw s7.24 fixed-point
-   samples (no clip/shift here); the wrapper rounds and clips to 16-bit
-   at readout, which lets it round-to-nearest instead of floor-shift. */
+/* Round an s7.24 sample to nearest and clip it to 16 bits. The bias is added
+   as unsigned so that a near-INT32_MAX sample from a malformed stream wraps
+   instead of overflowing. Plain compares, not Xtensa `clamps`: inline asm in
+   the loops below would keep GCC from using zero-overhead loops. */
+STIN ogg_int16_t pcm16(ogg_int32_t x){
+  x=(ogg_int32_t)((ogg_uint32_t)x+(1<<8))>>9;
+  if(x>32767)x=32767;
+  if(x<-32768)x=-32768;
+  return (ogg_int16_t)x;
+}
+
+/* reconstruction + window + overlap-add, rounded to 16-bit PCM */
 void mdct_unroll_lap(int n0,int n1,
 		     int lW,int W,
 		     DATA_TYPE *in,
 		     DATA_TYPE *right,
 		     const LOOKUP_T *w0,
 		     const LOOKUP_T *w1,
-		     ogg_int32_t *out,
+		     ogg_int16_t *out,
 		     int step,
 		     int start, /* samples, this frame */
 		     int end    /* samples, this frame */){
 
   DATA_TYPE *l=in+(W&&lW ? n1>>1 : n0>>1);
   DATA_TYPE *r=right+(lW ? n1>>2 : n0>>2);
-  DATA_TYPE *post;
   const LOOKUP_T *wR=(W && lW ? w1+(n1>>1) : w0+(n0>>1));
   const LOOKUP_T *wL=(W && lW ? w1         : w0        );
 
   int preLap=(lW && !W ? (n1>>2)-(n0>>2) : 0 );
   int halfLap=(lW && W ? (n1>>2) : (n0>>2) );
   int postLap=(!lW && W ? (n1>>2)-(n0>>2) : 0 );
-  int n,off;
+  int n,off,k;
 
   /* preceding direct-copy lapping from previous frame, if any */
   if(preLap){
     n      = (end<preLap?end:preLap);
     off    = (start<preLap?start:preLap);
-    post   = r-n;
     r     -= off;
     start -= off;
     end   -= n;
-    while(r>post){
-      *out = (*--r);
+    for(k=n-off;k>0;k--){
+      *out = pcm16(*--r);
       out+=step;
     }
   }
@@ -507,32 +514,30 @@ void mdct_unroll_lap(int n0,int n1,
   /* cross-lap; two halves due to wrap-around */
   n      = (end<halfLap?end:halfLap);
   off    = (start<halfLap?start:halfLap);
-  post   = r-n;
   r     -= off;
   l     -= off*2;
   start -= off;
   wR    -= off;
   wL    += off;
   end   -= n;
-  while(r>post){
+  for(k=n-off;k>0;k--){
     l-=2;
-    *out = (MULT31(*--r,*--wR) + MULT31(*l,*wL++));
+    *out = pcm16(MULT31(*--r,*--wR) + MULT31(*l,*wL++));
     out+=step;
   }
 
   n      = (end<halfLap?end:halfLap);
   off    = (start<halfLap?start:halfLap);
-  post   = r+n;
   r     += off;
   l     += off*2;
   start -= off;
   end   -= n;
   wR    -= off;
   wL    += off;
-  while(r<post){
+  for(k=n-off;k>0;k--){
     /* MULT31 truncates, so -MULT31(l,w) != MULT31(-l,w); negate the
        sample before the multiply to match the master pipeline's rounding */
-    *out = (MULT31(*r++,*--wR) + MULT31(-*l,*wL++));
+    *out = pcm16(MULT31(*r++,*--wR) + MULT31(-*l,*wL++));
     out+=step;
     l+=2;
   }
@@ -543,10 +548,9 @@ void mdct_unroll_lap(int n0,int n1,
   if(postLap){
     n      = (end<postLap?end:postLap);
     off    = (start<postLap?start:postLap);
-    post   = l+n*2;
     l     += off*2;
-    while(l<post){
-      *out = (-*l);
+    for(k=n-off;k>0;k--){
+      *out = pcm16(-*l);
       out+=step;
       l+=2;
     }
