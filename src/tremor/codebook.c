@@ -1024,8 +1024,11 @@ void vorbis_book_init_packed(codebook *s,vorbis_info *vi){
 }
 
 /* A position in the packet as one bit offset from a word-aligned base. A
-   read at pos<end touches only words inside the packet and returns 32 valid
-   bits. */
+   read at pos<end returns 32 valid bits and touches nothing past the packet.
+   On ESP targets the base is b->ptr rounded down, so near the start of an
+   unaligned packet the first word can include up to three bytes before it.
+   That is harmless, and the same as in bitwise.c: an aligned load stays in a
+   word that also holds packet bytes, and the shift drops the others. */
 typedef struct {
   const unsigned char *base;
   long pos;
