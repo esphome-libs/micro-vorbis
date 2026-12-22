@@ -48,12 +48,13 @@
 #include "mdct.h"
 #include "mdct_lookup.h"
 
-/* used by the lowmem bitreverse permutation (mdct_bitreverse) below */
-static unsigned char bitrev[16]={0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
-
-STIN int bitrev12(int x){
-  return bitrev[x>>8]|(bitrev[(x&0x0f0)>>4]<<4)|(((int)bitrev[x&0x00f])<<8);
-}
+/* 6-bit reversal, used by mdct_bitreverse below */
+static const unsigned char bitrev6[64]={
+   0,32,16,48, 8,40,24,56, 4,36,20,52,12,44,28,60,
+   2,34,18,50,10,42,26,58, 6,38,22,54,14,46,30,62,
+   1,33,17,49, 9,41,25,57, 5,37,21,53,13,45,29,61,
+   3,35,19,51,11,43,27,59, 7,39,23,55,15,47,31,63
+};
 
 /* ====================================================================
  * Lowmem half-block backward MDCT. Operates on n/2 values in place and
@@ -282,27 +283,32 @@ STIN void mdct_butterflies(DATA_TYPE *x,int points,int shift){
    reconstruction step (the master-shaped pipeline's variant that did was
    removed with mdct_backward_full) */
 STIN void mdct_bitreverse(DATA_TYPE *x,int n,int shift){
-  int          bit   = 0;
+  int          left  = n>>2;
+  int          hi    = 0;
   DATA_TYPE   *w     = x+(n>>1);
 
+  /* Pair i swaps with pair rev12(i)>>(shift+1), and x advances two values per
+     pair, so rev12(i)>>shift is its offset in x. The low six bits of i reverse
+     into the high half of rev12(i), so its low half is fixed for 64 pairs. */
   do{
-    DATA_TYPE  b     = bitrev12(bit++);
-    DATA_TYPE *xx    = x + (b>>shift);
-    REG_TYPE  r;
+    DATA_TYPE *xh    = x+(bitrev6[hi++]>>shift);
+    const unsigned char *lo = bitrev6;
+    int        k     = left<64?left:64;
+    left-=k;
 
-               w    -= 2;
-
-	       if(w>xx){
-
-		 r      = xx[0];
-		 xx[0]  = w[0];
-		 w[0]   = r;
-
-		 r      = xx[1];
-		 xx[1]  = w[1];
-		 w[1]   = r;
-	       }
-  }while(w>x);
+    do{
+      DATA_TYPE *xx  = xh+((*lo++<<6)>>shift);
+      w-=2;
+      if(w>xx){
+	REG_TYPE r0=xx[0], r1=xx[1];
+	REG_TYPE r2=w[0],  r3=w[1];
+	xx[0]=r2;
+	xx[1]=r3;
+	w[0]=r0;
+	w[1]=r1;
+      }
+    }while(--k);
+  }while(left);
 }
 
 STIN void mdct_step7(DATA_TYPE *x,int n,int step){

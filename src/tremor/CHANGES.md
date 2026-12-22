@@ -261,6 +261,9 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   doubling the result, keeping one more bit per product. This adds one
   negate per twiddle pair, needs `|a|,|b| < 2^30` (64x full scale), and
   raises PSNR against libvorbis by 3 to 4 dB on every stream.
+- **`mdct_bitreverse` uses a 6-bit table**: lowmem reverses all 12 index bits
+  for every pair with three lookups. The fork's loop reverses only the low
+  six; the rest are fixed for a run of 64 pairs. Same permutation.
 - **Counted loops in `mdct_butterfly_generic`**: both halves count
   `1024/step` iterations instead of comparing `T` against the table end.
   GCC then emits Xtensa zero-overhead loops, and the freed register keeps
