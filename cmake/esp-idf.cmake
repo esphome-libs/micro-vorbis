@@ -59,6 +59,13 @@ function(tremor_configure_esp_idf COMPONENT_LIB COMPONENT_DIR)
         COMPILE_FLAGS "-w"
     )
 
+    # The MDCT is faster this way on the ESP32-S3. Not measured on other targets, which
+    # keep -O3. Source options follow the target's, so this -O wins.
+    if(target STREQUAL "esp32s3")
+        set_property(SOURCE "${COMPONENT_DIR}/src/tremor/mdct.c"
+                     APPEND PROPERTY COMPILE_OPTIONS -O2 -fsched-pressure)
+    endif()
+
     message(STATUS "Vorbis: Configured for ESP-IDF target ${target}")
 endfunction()
 
