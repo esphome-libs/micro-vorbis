@@ -53,7 +53,17 @@ typedef struct codebook{
   int         q_pack;
   void       *q_val;
 
+  /* microVorbis: packed-value residue path (see _add_packed in codebook.c).
+     When packed_ok is set, a value q dequantizes to packed_add+q*packed_del,
+     modulo 2^32, at point RESIDUE_POINT. */
+  int          packed_ok;
+  ogg_uint32_t packed_add;
+  ogg_uint32_t packed_del;
+
 } codebook;
+
+/* The fixed point position res012.c decodes residue at */
+#define RESIDUE_POINT (-8)
 
 extern void vorbis_book_clear(codebook *b);
 /* microVorbis: builds the book in vi's codebook scratch buffer (see

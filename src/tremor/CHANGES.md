@@ -195,6 +195,18 @@ commits `28965ede` and `a629068d`):
   byte-vs-short branch in the `dec_type 2` path is hoisted out of the
   per-dimension loop with pre-typed pointers, and the `dec_type 3` path uses
   typed pointer arithmetic instead of `void *` arithmetic.
+- **Packed-value residue path** (`codebook.c`, `res012.c`): residue books of
+  real streams are `dec_type 1` with a scale that reduces to `add + q*del`.
+  `_packed_init` precomputes that scale at unpack, and `_add_packed` decodes
+  such books in one loop: the bit position stays in a register, and values
+  are added straight to the output instead of through a vector buffer. It has
+  variants for one plane, two planes, and any channel count. Codewords within
+  the last words of the packet, and any without a leaf, go through
+  `decode_map_apply` as before, so end-of-packet behavior is unchanged.
+  Output is bit-identical.
+- **Unused residue stages are skipped** (`res012.c`): the first stage records
+  which stages the packet's partitions use, and later stages none of them use
+  are not scanned.
 - **Codebook-specific memory placement**: `book_param`, `dec_table`, and
   `q_val` come from the `vorbis_info` book heap (see Setup heaps below),
   whose blocks are allocated through `_ogg_codebook_malloc`, which on ESP-IDF
