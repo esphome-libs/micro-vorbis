@@ -226,11 +226,9 @@ Decoding 48 kHz stereo Ogg Vorbis (~128 kbit/s VBR), single stream:
 
 | Chip | Clock | Working buffers | Wall-clock (30s audio) | Per-task RTF | Throughput |
 | ---- | ----- | --------------- | ---------------------- | ------------ | ---------- |
-| ESP32 | 240 MHz | Internal RAM | 4.7s | 0.156 | 6.4x real-time |
+| ESP32 | 240 MHz | Internal RAM | 3.8s | 0.126 | 7.9x real-time |
 | ESP32-S3 | 240 MHz | PSRAM | 1.9s | 0.063 | 15.8x real-time |
-| ESP32-P4 (rev < 3.0) | 360 MHz | PSRAM | 1.9s | 0.062 | 16.1x real-time |
-
-The ESP32 and ESP32-P4 rows were measured on v0.2.2, before the decoding changes that the ESP32-S3 row includes.
+| ESP32-P4 (rev < 3.0) | 360 MHz | PSRAM | 1.3s | 0.043 | 23.1x real-time |
 
 On the original ESP32, PSRAM access is much slower than internal SRAM, so the benchmark places decoder state and demuxer buffers in internal RAM (`CONFIG_MICRO_VORBIS_STATE_PREFER_INTERNAL=y`, `CONFIG_MICRO_VORBIS_OGG_DECODER_PREFER_INTERNAL=y`); the ESP32-S3 and ESP32-P4 leave them in PSRAM (the default) with negligible penalty.
 

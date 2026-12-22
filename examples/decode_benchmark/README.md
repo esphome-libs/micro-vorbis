@@ -124,20 +124,20 @@ The benchmark shows how performance scales with concurrent tasks on the dual-cor
 
 Each stream decodes on a single thread. A second stream on the other core raises combined throughput to about 30x real-time, but the two cores share one PSRAM bus, so each task slows down under contention.
 
-The dual-core ESP32-P4 (rev < 3.0, hex PSRAM, 360 MHz) scales nearly linearly to two tasks (one per core). Three and four tasks share the two cores, so each takes about twice as long, with little added bus contention. These numbers are from v0.2.2 and do not include the later decoding changes that the ESP32-S3 table does:
+The dual-core ESP32-P4 (rev < 3.0, hex PSRAM, 360 MHz) scales nearly linearly to two tasks (one per core). Three and four tasks share the two cores, so each takes about twice as long, with little added bus contention.
 
 | Tasks | Wall-clock | Per-task RTF | Notes |
 | ----- | ---------- | ------------ | ----- |
-| 1 | 1.9s | 0.062 (16.1x) | Single task on one core |
-| 2 | 1.9s | 0.063 (15.9x) | One task per core, ~32x combined |
-| 3 | 3.8s | 0.125 (8.0x) | Core 0 has 2 tasks, core 1 has 1 |
-| 4 | 3.8s | 0.126 (7.9x) | Two tasks per core |
+| 1 | 1.3s | 0.043 (23.1x) | Single task on one core |
+| 2 | 1.3s | 0.044 (22.5x) | One task per core, ~45x combined |
+| 3 | 2.7s | 0.088 (11.3x) | Core 0 has 2 tasks, core 1 has 1 |
+| 4 | 2.7s | 0.091 (11.0x) | Two tasks per core |
 
-The benchmark stops at one task on the plain ESP32 (quad PSRAM WROVER, 240 MHz; `DECODE_BENCH_MAX_CONCURRENT_TASKS` defaults to 1 when `CONFIG_IDF_TARGET_ESP32` is set), and its `sdkconfig.defaults.esp32` places decoder state and demuxer buffers in internal RAM because PSRAM is much slower on the original ESP32. This number is also from v0.2.2:
+The benchmark stops at one task on the plain ESP32 (quad PSRAM WROVER, 240 MHz; `DECODE_BENCH_MAX_CONCURRENT_TASKS` defaults to 1 when `CONFIG_IDF_TARGET_ESP32` is set), and its `sdkconfig.defaults.esp32` places decoder state and demuxer buffers in internal RAM because PSRAM is much slower on the original ESP32.
 
 | Tasks | Wall-clock | Per-task RTF | Notes |
 | ----- | ---------- | ------------ | ----- |
-| 1 | 4.7s | 0.156 (6.4x) | Single task, working buffers in internal RAM |
+| 1 | 3.8s | 0.126 (7.9x) | Single task, working buffers in internal RAM |
 
 `sdkconfig.defaults.esp32` runs flash at 80 MHz in DIO mode, which ESP-IDF requires before it allows 80 MHz PSRAM (at 40 MHz flash, `CONFIG_SPIRAM_SPEED_80M` silently falls back to 40 MHz). Before using these clocks in an application, note that some ESP32-WROVER-B and -E batches run flash at 80 MHz but PSRAM only at 40 MHz, and fail at boot with "PSRAM chip not found or not supported". Set `CONFIG_SPIRAM_SPEED_40M=y` on those boards.
 
