@@ -120,7 +120,7 @@ menu "microVorbis Decoder"
 
                 These tables are accessed with random-access patterns in the innermost
                 decode loop for every audio frame, making them highly sensitive to
-                memory latency. Total codebook size is typically 5-20KB per decoder
+                memory latency. Total codebook size is typically 8-25KB per decoder
                 instance with the lowmem codebook approach.
 
                 - Prefer internal: Best decode performance (recommended)
@@ -159,7 +159,7 @@ menu "microVorbis Decoder"
                 bool "Internal RAM only"
                 help
                     Never use PSRAM for codebook tables. Only use internal RAM.
-                    Uses approximately 5-20KB of internal RAM per decoder instance
+                    Uses approximately 8-25KB of internal RAM per decoder instance
                     depending on the Vorbis file.
 
         endchoice
