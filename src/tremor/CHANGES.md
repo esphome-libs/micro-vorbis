@@ -552,6 +552,10 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   the commented-out `_analysis_output` scaffolding are absent (the counter's
   non-atomic increment was a data race across concurrent decoder instances),
   as is the `<stdio.h>` include they needed.
+- **Channel decoupling is its own function** (`mapping0_decouple` in
+  `mapping0.c`), so that its loop does not compete with `mapping0_inverse` for
+  registers. It copies the magnitude when the angle is zero, as it is for most
+  bins; the output is the same.
 - **`res012.c`**: master's `#ifdef TRAIN_RES` block is absent (it referenced
   a `training_data` member that never existed on this struct).
 - **`floor0.c`**: `vorbis_lsp_to_curve` is `static`. The floor 0 curve math
