@@ -44,14 +44,6 @@ constexpr uint64_t INVALID_GRANULE_POSITION = 0xFFFFFFFFFFFFFFFFULL;
 // can reach several KB depending on encoding complexity.
 constexpr size_t MIN_VORBIS_PACKET_SIZE = 1024;    // Initial buffer allocation
 constexpr size_t MAX_VORBIS_PACKET_SIZE = 131072;  // 128 KB max for any Vorbis packet
-
-// Tremor fixed-point format: PCM samples are s7.24 (full scale +/-1.0 = +/-2^24)
-// Shift right by 9 bits to convert to 16-bit signed integer range
-constexpr int TREMOR_PCM_SHIFT = 9;
-// Half-LSB bias added before the truncating >>TREMOR_PCM_SHIFT so the result
-// rounds to nearest (ties toward +inf) instead of flooring. Costs one add per
-// sample; halves the worst-case quantization error from 1 LSB to 1/2 LSB.
-constexpr ogg_int32_t TREMOR_PCM_ROUND = 1 << (TREMOR_PCM_SHIFT - 1);
 }  // namespace
 
 /// @brief Pimpl struct holding Tremor decoder state to avoid exposing Tremor headers
@@ -77,63 +69,6 @@ static ogg_packet make_ogg_packet(const uint8_t* data, size_t length, bool is_bo
     op.granulepos = granule_pos;
     op.packetno = packetno;
     return op;
-}
-
-// Clip a 32-bit value to 16-bit signed range [-32768, 32767]
-static inline int16_t clip_to_16(ogg_int32_t val) {
-#ifdef __XTENSA__
-    // Xtensa clamps: single-cycle saturation to [-2^15, 2^15-1]
-    ogg_int32_t result;
-    __asm__("clamps %0, %1, 15" : "=r"(result) : "r"(val));
-    return static_cast<int16_t>(result);
-#else
-    if (val > INT16_MAX) {
-        return INT16_MAX;
-    }
-    if (val < INT16_MIN) {
-        return INT16_MIN;
-    }
-    return static_cast<int16_t>(val);
-#endif
-}
-
-// Round a Tremor s7.24 sample to nearest and clip to int16. The half-LSB bias is
-// added as unsigned so the add wraps instead of overflowing (signed-overflow UB)
-// on a near-INT32_MAX sample from a malformed stream. Bit-identical to
-// (val + TREMOR_PCM_ROUND) >> TREMOR_PCM_SHIFT for any value full scale (+/-2^24)
-// can reach.
-static inline int16_t round_to_16(ogg_int32_t val) {
-    return clip_to_16(static_cast<ogg_int32_t>(static_cast<ogg_uint32_t>(val) + TREMOR_PCM_ROUND) >>
-                      TREMOR_PCM_SHIFT);
-}
-
-// Apply op(i) to every sample index in [0, num_samples), four indices per loop
-// iteration. The four calls in a step are independent, so the compiler can pipeline
-// the per-sample work (the round/clip chain) across lanes; the tail loop
-// covers a count that is not a multiple of four. op is a small functor that inlines
-// fully at -O2, so this adds no call overhead - it just hoists the 4x-unroll
-// scaffolding that the PCM conversion paths below would otherwise each repeat inline.
-template <typename Op>
-static inline void unrolled_for(size_t num_samples, Op op) {
-    size_t i = 0;
-    for (; i + 3 < num_samples; i += 4) {
-        op(i);
-        op(i + 1);
-        op(i + 2);
-        op(i + 3);
-    }
-    for (; i < num_samples; i++) {
-        op(i);
-    }
-}
-
-// Convert one planar source channel to int16 and scatter it into the interleaved
-// output at output channel ch (stride = out_channels). Shared by every output path
-// (raw channel selection, upmix, and the native copy, which a smart downmix also
-// takes); they differ only in how src and ch are chosen.
-static inline void emit_plane(const ogg_int32_t* src, int16_t* dst, size_t num_samples,
-                              uint8_t out_channels, uint8_t ch) {
-    unrolled_for(num_samples, [&](size_t i) { dst[i * out_channels + ch] = round_to_16(src[i]); });
 }
 
 // Smart-downmix weights. The fold follows ITU-R BS.775 (also the ATSC A/52 Lo/Ro
@@ -814,6 +749,10 @@ OggVorbisResult OggVorbisDecoder::handle_setup_packet(const uint8_t* packet_data
     }
     this->tremor_->block_initialized = true;
 
+    // Everything decoding requires is allocated. The residue tables only make it faster,
+    // so they come last, and the stream decodes without any that don't fit.
+    vorbis_info_build_tables(&this->tremor_->vi);
+
     this->packet_count_++;
     this->state_ = STATE_DECODING;
     // All three headers parsed and DSP initialized: the PCM format is now available.
@@ -876,14 +815,6 @@ OggVorbisResult OggVorbisDecoder::handle_audio_packet(const uint8_t* packet_data
     return this->output_pcm(output, output_size_bytes, bytes_written);
 }
 
-namespace {
-// Samples per lapout strip. Tremor's readout is now per-channel and non-consuming
-// (vorbis_synthesis_lapout), so PCM is drained in fixed-size chunks instead of one
-// pointer grab for the whole packet. 64 keeps the per-channel stack strip small
-// (256 bytes) while keeping the mdct_unroll_lap call count low.
-constexpr size_t LAPOUT_CHUNK = 64;
-}  // namespace
-
 OggVorbisResult OggVorbisDecoder::output_pcm(uint8_t* output, size_t output_size_bytes,
                                              size_t& bytes_written) {
     const uint8_t stream_channels = static_cast<uint8_t>(this->tremor_->vi.channels);
@@ -891,65 +822,56 @@ OggVorbisResult OggVorbisDecoder::output_pcm(uint8_t* output, size_t output_size
 
     // Frames to write this call: the rest of the current packet's output, limited to
     // the whole frames that fit. decode() has already checked that at least one frame
-    // fits and that some output is pending. Each strip below reconstructs exactly the
-    // frames it writes, and vorbis_synthesis_read then advances the readout window past
-    // them, so a later call resumes where this one stopped and repeats no work.
+    // fits and that some output is pending. Tremor reconstructs exactly the frames asked
+    // for, and vorbis_synthesis_read then advances the readout window past them, so a
+    // later call resumes where this one stopped and repeats no work.
     const size_t pending = this->get_pending_frames();
     const size_t room = output_size_bytes / this->output_frame_bytes();
     const size_t num_samples = pending < room ? pending : room;
 
-    // Convert from tremor fixed-point s7.24 format to interleaved 16-bit PCM, one
-    // LAPOUT_CHUNK-sample strip at a time: lapout reconstructs (iMDCT tail + window +
-    // overlap-add) directly into a small stack buffer, which is then converted with
-    // the same math the old whole-packet-plane path used.
+    // vorbis_synthesis_lapout does the windowing, overlap-add, rounding and clipping,
+    // writing one plane straight to its channel of the interleaved output.
     int16_t* pcm_output = reinterpret_cast<int16_t*>(output);
+    const auto emit_plane = [&](int plane, uint8_t ch) {
+        vorbis_synthesis_lapout(&this->tremor_->vd, plane, pcm_output + ch, output_channels,
+                                static_cast<int>(num_samples));
+    };
 
-    size_t samples_done = 0;
-    while (samples_done < num_samples) {
-        const size_t chunk = (num_samples - samples_done < LAPOUT_CHUNK)
-                                 ? (num_samples - samples_done)
-                                 : LAPOUT_CHUNK;
-        int16_t* out_chunk = pcm_output + samples_done * output_channels;
-        ogg_int32_t strip[LAPOUT_CHUNK];
-
-        if (this->sel_count_ > 0) {
-            // Raw channel selection: each output channel copies one source plane
-            // at unity (no mixing), or emits silence if that role is absent from
-            // the file's layout. sel_count_ <= 8, so output_channels <= 8 here.
-            for (uint8_t ch = 0; ch < output_channels; ch++) {
-                const int plane = role_to_plane(this->sel_[ch], stream_channels);
-                if (plane < 0) {
-                    // Role absent from this layout: emit silence for the channel.
-                    for (size_t i = 0; i < chunk; i++) {
-                        out_chunk[i * output_channels + ch] = 0;
-                    }
-                } else {
-                    vorbis_synthesis_lapout(&this->tremor_->vd, plane, strip,
-                                            static_cast<int>(chunk));
-                    emit_plane(strip, out_chunk, chunk, output_channels, ch);
+    if (this->sel_count_ > 0) {
+        // Raw channel selection: each output channel copies one source plane
+        // at unity (no mixing), or emits silence if that role is absent from
+        // the file's layout. sel_count_ <= 8, so output_channels <= 8 here.
+        for (uint8_t ch = 0; ch < output_channels; ch++) {
+            const int plane = role_to_plane(this->sel_[ch], stream_channels);
+            if (plane < 0) {
+                // Role absent from this layout: emit silence for the channel.
+                for (size_t i = 0; i < num_samples; i++) {
+                    pcm_output[i * output_channels + ch] = 0;
                 }
-            }
-        } else if (output_channels > stream_channels) {
-            // Upmix: a mono source requested as stereo. Reconstruct the one plane
-            // and copy it to both output channels.
-            vorbis_synthesis_lapout(&this->tremor_->vd, 0, strip, static_cast<int>(chunk));
-            for (uint8_t ch = 0; ch < output_channels; ch++) {
-                emit_plane(strip, out_chunk, chunk, output_channels, ch);
-            }
-        } else {
-            // Native copy or smart downmix: each output channel is one plane at
-            // unity. For a downmix, Tremor has already folded the sources into
-            // planes 0..output_channels-1 before the iMDCT (vorbis_synthesis_set_mix).
-            for (uint8_t ch = 0; ch < output_channels; ch++) {
-                vorbis_synthesis_lapout(&this->tremor_->vd, ch, strip, static_cast<int>(chunk));
-                emit_plane(strip, out_chunk, chunk, output_channels, ch);
+            } else {
+                emit_plane(plane, ch);
             }
         }
-
-        // Advance the readout window past this chunk before reconstructing the next.
-        vorbis_synthesis_read(&this->tremor_->vd, static_cast<int>(chunk));
-        samples_done += chunk;
+    } else if (output_channels > stream_channels) {
+        // Upmix: a mono source requested as stereo. Reconstruct the one plane
+        // and copy it to the other output channels.
+        emit_plane(0, 0);
+        for (size_t i = 0; i < num_samples; i++) {
+            int16_t* frame = pcm_output + i * output_channels;
+            for (uint8_t ch = 1; ch < output_channels; ch++) {
+                frame[ch] = frame[0];
+            }
+        }
+    } else {
+        // Native copy or smart downmix: each output channel is one plane at
+        // unity. For a downmix, Tremor has already folded the sources into
+        // planes 0..output_channels-1 before the iMDCT (vorbis_synthesis_set_mix).
+        for (uint8_t ch = 0; ch < output_channels; ch++) {
+            emit_plane(ch, ch);
+        }
     }
+
+    vorbis_synthesis_read(&this->tremor_->vd, static_cast<int>(num_samples));
 
     // Note: start-priming and end-of-stream granule trimming are handled inside
     // Tremor (vorbis_synthesis_blockin), which trims out_begin/out_end before

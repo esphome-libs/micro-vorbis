@@ -325,6 +325,28 @@ static void render_line(int n, int x0,int x1,int y0,int y1,ogg_int32_t *d){
   if(n>x1)n=x1;
   ady-=abs(base*adx);
 
+  if(!base && x<n){
+    /* Slope below one, as nearly every line has: y only changes when err wraps,
+       so the gain stays in a register between changes. Bins without residue
+       stay zero. */
+    ogg_int32_t gain=FLOOR_fromdB_LOOKUP[y];
+    n-=x;
+    d+=x;
+    err=-adx;
+    do{
+      ogg_int32_t v=*d;
+      if(v)*d=MULT31_SHIFT15(v,gain);
+      d++;
+      err+=ady;
+      if(err>=0){
+	err-=adx;
+	y+=sy;
+	gain=FLOOR_fromdB_LOOKUP[y];
+      }
+    }while(--n);
+    return;
+  }
+
   if(x<n)
     d[x]= MULT31_SHIFT15(d[x],FLOOR_fromdB_LOOKUP[y]);
 

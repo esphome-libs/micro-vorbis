@@ -67,36 +67,36 @@ Navigate to **Component config, microVorbis Decoder** to adjust:
 Each iteration tests 1, 2, 3, and 4 concurrent tasks (only 1 on the ESP32). The sample run below is on an ESP32-S3 (240 MHz, octal PSRAM, decoder state in PSRAM). Per-target numbers are in the [Performance Scaling](#performance-scaling) tables.
 
 ```text
-I (1021) DECODE_BENCH: --- VORBIS (Vorbis) - 1 concurrent task ---
-I (1021) DECODE_BENCH: Task 0 starting VORBIS decode...
-I (4061) DECODE_BENCH: Task 0 finished (3028 ms)
-I (4061) DECODE_BENCH: Task 0: Frame (us): min=278 max=2377 avg=2126.5 sd=167.2 (n=1415)
-I (4061) DECODE_BENCH: Task 0: Total: 3028 ms (setup: 12 ms, decode: 3015 ms), 30.0s audio, RTF: 0.101 (9.9x), decode RTF: 0.101 (9.9x), core 0
-I (4071) DECODE_BENCH: Task 0: Decoder footprint: 38312 bytes (internal: 21072, PSRAM: 17240) (arena + PCM buffer)
+I (747) DECODE_BENCH: --- VORBIS (Vorbis) - 1 concurrent task ---
+I (747) DECODE_BENCH: Task 0 starting VORBIS decode...
+I (2647) DECODE_BENCH: Task 0 finished (1894 ms)
+I (2647) DECODE_BENCH: Task 0: Frame (us): min=201 max=1537 avg=1324.5 sd=95.5 (n=1415)
+I (2647) DECODE_BENCH: Task 0: Total: 1894 ms (setup: 13 ms, decode: 1880 ms), 30.0s audio, RTF: 0.063 (15.8x), decode RTF: 0.063 (16.0x), core 0
+I (2667) DECODE_BENCH: Task 0: Decoder footprint: 42380 bytes (internal: 25140, PSRAM: 17240) (arena + PCM buffer)
 
-I (4081) DECODE_BENCH: --- VORBIS (Vorbis) - 2 concurrent tasks ---
-I (4091) DECODE_BENCH: Task 0 starting VORBIS decode...
-I (4091) DECODE_BENCH: Task 1 starting VORBIS decode...
-I (7491) DECODE_BENCH: Task 0 finished (3396 ms)
-I (7501) DECODE_BENCH: Task 1 finished (3396 ms)
-I (7501) DECODE_BENCH: Task 0: Frame (us): min=301 max=2696 avg=2385.7 sd=192.8 (n=1415)
-I (7501) DECODE_BENCH: Task 0: Total: 3396 ms (setup: 14 ms, decode: 3382 ms), 30.0s audio, RTF: 0.113 (8.8x), decode RTF: 0.113 (8.9x), core 0
-I (7511) DECODE_BENCH: Task 1: Frame (us): min=277 max=2771 avg=2385.9 sd=197.2 (n=1415)
-I (7521) DECODE_BENCH: Task 1: Total: 3396 ms (setup: 13 ms, decode: 3382 ms), 30.0s audio, RTF: 0.113 (8.8x), decode RTF: 0.113 (8.9x), core 1
+I (2677) DECODE_BENCH: --- VORBIS (Vorbis) - 2 concurrent tasks ---
+I (2677) DECODE_BENCH: Task 0 starting VORBIS decode...
+I (2687) DECODE_BENCH: Task 1 starting VORBIS decode...
+I (4717) DECODE_BENCH: Task 0 finished (2031 ms)
+I (4717) DECODE_BENCH: Task 1 finished (2030 ms)
+I (4717) DECODE_BENCH: Task 0: Frame (us): min=211 max=1618 avg=1420.7 sd=113.1 (n=1415)
+I (4727) DECODE_BENCH: Task 0: Total: 2031 ms (setup: 14 ms, decode: 2016 ms), 30.0s audio, RTF: 0.068 (14.8x), decode RTF: 0.067 (14.9x), core 0
+I (4737) DECODE_BENCH: Task 1: Frame (us): min=200 max=1590 avg=1420.6 sd=115.5 (n=1415)
+I (4747) DECODE_BENCH: Task 1: Total: 2030 ms (setup: 14 ms, decode: 2016 ms), 30.0s audio, RTF: 0.068 (14.8x), decode RTF: 0.067 (14.9x), core 1
 
 ...
 
-I (22031) DECODE_BENCH: --- Summary ---
-I (22031) DECODE_BENCH: VORBIS (Vorbis):
-I (22041) DECODE_BENCH:   1 task:     3033 ms
-I (22041) DECODE_BENCH:   2 tasks:    3406 ms
-I (22051) DECODE_BENCH:   3 tasks:    6382 ms
-I (22051) DECODE_BENCH:   4 tasks:    7965 ms
-I (22051) DECODE_BENCH: All decodes successful: YES
-I (22061) DECODE_BENCH: Free heap: 17105992 bytes
-I (22061) DECODE_BENCH: Min free heap ever:     16820808 bytes
-I (22071) DECODE_BENCH: Min free internal ever: 115160 bytes
-I (22071) DECODE_BENCH: Min free PSRAM ever:    16705648 bytes
+I (14207) DECODE_BENCH: --- Summary ---
+I (14207) DECODE_BENCH: VORBIS (Vorbis):
+I (14217) DECODE_BENCH:   1 task:     1899 ms
+I (14217) DECODE_BENCH:   2 tasks:    2040 ms
+I (14217) DECODE_BENCH:   3 tasks:    3931 ms
+I (14227) DECODE_BENCH:   4 tasks:    5367 ms
+I (14227) DECODE_BENCH: All decodes successful: YES
+I (14237) DECODE_BENCH: Free heap: 8717516 bytes
+I (14237) DECODE_BENCH: Min free heap ever:     8416488 bytes
+I (14247) DECODE_BENCH: Min free internal ever: 99304 bytes
+I (14247) DECODE_BENCH: Min free PSRAM ever:    8317184 bytes
 ```
 
 ### Output Fields
@@ -117,27 +117,27 @@ The benchmark shows how performance scales with concurrent tasks on the dual-cor
 
 | Tasks | Wall-clock | Per-task RTF | Notes |
 | ----- | ---------- | ------------ | ----- |
-| 1 | 3.0s | 0.101 (9.9x) | Single task on one core |
-| 2 | 3.4s | 0.113 (8.8x) | One task per core |
-| 3 | 6.4s | 0.213 (4.7x) | Core 0 has 2 tasks, core 1 has 1 |
-| 4 | 7.7s | 0.255 (3.9x) | Two tasks per core |
+| 1 | 1.9s | 0.063 (15.8x) | Single task on one core |
+| 2 | 2.0s | 0.068 (14.8x) | One task per core |
+| 3 | 3.9s | 0.130 (7.7x) | Core 0 has 2 tasks, core 1 has 1 |
+| 4 | 5.4s | 0.179 (5.6x) | Two tasks per core |
 
-Each stream decodes on a single thread. A second stream on the other core raises combined throughput to about 18x real-time, but the two cores share one PSRAM bus, so each task slows down under contention.
+Each stream decodes on a single thread. A second stream on the other core raises combined throughput to about 30x real-time, but the two cores share one PSRAM bus, so each task slows down under contention.
 
-The dual-core ESP32-P4 (rev < 3.0, hex PSRAM, 360 MHz) decodes the same clip about 1.6x faster per stream and scales nearly linearly to two tasks (one per core). Three and four tasks share the two cores, so each takes about twice as long, with little added bus contention:
-
-| Tasks | Wall-clock | Per-task RTF | Notes |
-| ----- | ---------- | ------------ | ----- |
-| 1 | 1.9s | 0.062 (16.1x) | Single task on one core |
-| 2 | 1.9s | 0.063 (15.9x) | One task per core, ~32x combined |
-| 3 | 3.8s | 0.125 (8.0x) | Core 0 has 2 tasks, core 1 has 1 |
-| 4 | 3.8s | 0.126 (7.9x) | Two tasks per core |
-
-The benchmark stops at one task on the plain ESP32 (quad PSRAM WROVER, 240 MHz; `DECODE_BENCH_MAX_CONCURRENT_TASKS` defaults to 1 when `CONFIG_IDF_TARGET_ESP32` is set), and its `sdkconfig.defaults.esp32` places decoder state and demuxer buffers in internal RAM because PSRAM is much slower on the original ESP32:
+The dual-core ESP32-P4 (rev < 3.0, hex PSRAM, 360 MHz) scales nearly linearly to two tasks (one per core). Three and four tasks share the two cores, so each takes about twice as long, with little added bus contention.
 
 | Tasks | Wall-clock | Per-task RTF | Notes |
 | ----- | ---------- | ------------ | ----- |
-| 1 | 4.7s | 0.156 (6.4x) | Single task, working buffers in internal RAM |
+| 1 | 1.3s | 0.043 (23.1x) | Single task on one core |
+| 2 | 1.3s | 0.044 (22.5x) | One task per core, ~45x combined |
+| 3 | 2.7s | 0.088 (11.3x) | Core 0 has 2 tasks, core 1 has 1 |
+| 4 | 2.7s | 0.091 (11.0x) | Two tasks per core |
+
+The benchmark stops at one task on the plain ESP32 (quad PSRAM WROVER, 240 MHz; `DECODE_BENCH_MAX_CONCURRENT_TASKS` defaults to 1 when `CONFIG_IDF_TARGET_ESP32` is set), and its `sdkconfig.defaults.esp32` places decoder state and demuxer buffers in internal RAM because PSRAM is much slower on the original ESP32.
+
+| Tasks | Wall-clock | Per-task RTF | Notes |
+| ----- | ---------- | ------------ | ----- |
+| 1 | 3.8s | 0.126 (7.9x) | Single task, working buffers in internal RAM |
 
 `sdkconfig.defaults.esp32` runs flash at 80 MHz in DIO mode, which ESP-IDF requires before it allows 80 MHz PSRAM (at 40 MHz flash, `CONFIG_SPIRAM_SPEED_80M` silently falls back to 40 MHz). Before using these clocks in an application, note that some ESP32-WROVER-B and -E batches run flash at 80 MHz but PSRAM only at 40 MHz, and fail at boot with "PSRAM chip not found or not supported". Set `CONFIG_SPIRAM_SPEED_40M=y` on those boards.
 
@@ -154,8 +154,8 @@ All tasks decode simultaneously with correct results, confirming that separate i
 
 **Memory usage with concurrent tasks:**
 
-- Each task needs its own decoder footprint (~38KB for this clip; varies by file)
-- With 4 concurrent tasks: roughly 153KB total
+- Each task needs its own decoder footprint (~42KB for this clip; varies by file)
+- With 4 concurrent tasks: roughly 169KB total
 - Plus 32KB FreeRTOS stack per task
 
 ## Configuration
@@ -166,7 +166,7 @@ To reduce PSRAM usage or improve performance, adjust memory preferences via menu
 
 - **Decoder state**: Prefer PSRAM (default with PSRAM enabled), prefer internal, PSRAM only, internal only
 - **Ogg decoder buffers**: Prefer PSRAM (default with PSRAM enabled), prefer internal, PSRAM only, internal only
-- **Codebook tables**: Prefer internal RAM (default with PSRAM enabled), prefer PSRAM, PSRAM only, internal only. Codebook lookups are random-access in the decode hot path, so moving them to PSRAM frees internal RAM (codebooks are typically 5-20KB per decoder) at a decode-speed cost.
+- **Codebook tables**: Prefer internal RAM (default with PSRAM enabled), prefer PSRAM, PSRAM only, internal only. Codebook lookups are random-access in the decode hot path, so moving them to PSRAM frees internal RAM (codebooks are typically 8-25KB per decoder) at a decode-speed cost.
 
 The per-target `sdkconfig.defaults.esp32` overrides the first two to internal RAM (`CONFIG_MICRO_VORBIS_STATE_PREFER_INTERNAL=y`, `CONFIG_MICRO_VORBIS_OGG_DECODER_PREFER_INTERNAL=y`) because PSRAM access is much slower on the original ESP32; codebook tables already default to internal RAM on all targets. The ESP32-S3 keeps the PSRAM default, where the placement penalty is negligible.
 
@@ -192,14 +192,14 @@ Keep clips ~30 seconds to fit in flash.
 
 | Type | Size | Notes |
 | ---- | ---- | ----- |
-| Flash | ~744KB | ~291KB code + 453KB music |
+| Flash | ~747KB | ~294KB code + 453KB music |
 | Task stack | 32KB each | Per FreeRTOS task |
-| Decoder footprint | 38,312 bytes per stream (21,072 internal + 17,240 PSRAM) | Measured for this clip (48kHz stereo, ~128kbit/s). Covers Tremor decoder state, codebook tables, Ogg demuxer buffers, and the output PCM buffer. The benchmark logs this per single-task run as "Decoder footprint" |
+| Decoder footprint | 42,380 bytes per stream (25,140 internal + 17,240 PSRAM) | Measured for this clip (48kHz stereo, ~128kbit/s). Covers Tremor decoder state, codebook tables, Ogg demuxer buffers, and the output PCM buffer. The benchmark logs this per single-task run as "Decoder footprint" |
 | Static RAM | ~15.5KB | Global variables |
 
 These bytes are specific to this clip. A different file can need more or less: the figure scales with sample rate, channel count, and the codebooks the encoder used.
 
-With 4 concurrent decode tasks the decoder footprint is roughly 4x the single-stream number, about 153KB total (~84KB internal, ~69KB PSRAM), plus a 32KB stack per task. In this run free internal RAM bottomed out at 115,160 bytes. Decoder allocations land in PSRAM by default through the component's `heap_caps` allocators.
+With 4 concurrent decode tasks the decoder footprint is roughly 4x the single-stream number, about 169KB total (~100KB internal, ~69KB PSRAM), plus a 32KB stack per task. In this run free internal RAM bottomed out at 99,304 bytes. Decoder allocations land in PSRAM by default through the component's `heap_caps` allocators.
 
 ## Troubleshooting
 
@@ -232,5 +232,5 @@ With 4 concurrent decode tasks the decoder footprint is roughly 4x the single-st
 
 - **Integer-only decoding**: Tremor uses fixed-point math exclusively. No floating-point option available.
 - **PSRAM configuration**: The component overrides Tremor's allocation macros (see `src/tremor/custom_allocator.h`) with `heap_caps`-based functions, so memory placement is explicit and set by Kconfig rather than the libc malloc heap. With PSRAM enabled, decoder state defaults to PSRAM; codebook tables, which are hit with random access in the decode hot path, default to faster internal RAM. This example enables PSRAM with `CONFIG_SPIRAM_USE_CAPS_ALLOC=y`, which keeps PSRAM out of the regular malloc heap and reachable only through `heap_caps`.
-- **Xtensa optimizations**: Uses `clamps` instruction for sample clipping on ESP32/ESP32-S2/ESP32-S3. Enabled automatically on Xtensa targets (compile-time `#ifdef __XTENSA__`).
+- **Xtensa optimizations**: Uses funnel-shift bit reads on ESP32/ESP32-S2/ESP32-S3. Enabled automatically on Xtensa targets (compile-time `#ifdef __XTENSA__`).
 - **Decoder-only**: Tremor is a decoder library only. No encoder equivalent exists.

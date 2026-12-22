@@ -155,7 +155,7 @@ See the [vorbis_to_wav example](host_examples/vorbis_to_wav) for a complete work
 | `OggVorbisDecoder(uint8_t channels = 0, bool enable_crc = false)` | Smart-downmix decoder. `channels`: 0 = stream default, 1 = mono, 2 = stereo; any other value uses the stream's channel count. |
 | `OggVorbisDecoder(const SpeakerRole* roles, uint8_t count, bool enable_crc = false)` | Raw channel-selecting decoder; output channel `i` is fed by the source channel matching `roles[i]`. |
 | `OggVorbisResult decode(const uint8_t* input, size_t input_len, uint8_t* output, size_t output_size_bytes, size_t& bytes_consumed, size_t& bytes_written)` | Decode input bytes to interleaved 16-bit PCM; returns an informational code (`>= 0`) or an error (`< 0`). `input` may be null when `input_len` is 0. `output_size_bytes` is at least one frame, recommended `max_output_bytes()`; see [Small Output Buffers](#small-output-buffers). |
-| `void reset()` | Reset decoder state for a new stream. Configuration and every reusable buffer are kept (the demuxer buffer, Tremor's block and DSP arenas, and the heaps holding the parsed setup and codebook tables); a buffer is replaced only when a later stream needs a larger one. A stream that fits what is kept makes no setup allocations except a short-lived codebook-unpack scratch, and none at all when the kept DSP arena is big enough to unpack the codebooks in. A setup heap that overflowed is merged into one chunk on the next stream, so a stream decoded repeatedly gets there by its third decode. Codebooks with more than 32 dimensions (no known encoder produces them) also allocate a short-lived vector on every decode call, so `decode()` can still return `ERROR_ALLOCATION_FAILED`. After a stream that failed before audio decoding, or any `ERROR_ALLOCATION_FAILED`, Tremor's memory is freed instead. Destroy the decoder to release all memory. |
+| `void reset()` | Reset decoder state for a new stream. Configuration and every reusable buffer are kept (the demuxer buffer, Tremor's block and DSP arenas, and the heaps holding the parsed setup and codebook tables); a buffer is replaced only when a later stream needs a larger one. A stream that fits what is kept makes no setup allocations except a short-lived codebook-unpack scratch, and none at all when the kept DSP arena is big enough to unpack the codebooks in. A setup heap that overflowed is merged into one chunk on the next stream, so a stream decoded repeatedly gets there by its third decode. A larger stream or packet needs more memory, so `decode()` can still return `ERROR_ALLOCATION_FAILED`. After a stream that failed before audio decoding, or any `ERROR_ALLOCATION_FAILED`, Tremor's memory is freed instead. Destroy the decoder to release all memory. |
 | `size_t get_required_output_bytes() const` | Byte count (all channels) of the last audio packet's whole output, the buffer size that takes it in one call; 0 before the first audio packet. |
 | `size_t get_pending_bytes() const` | Decoded output not yet written, in bytes (all channels); nonzero only with a buffer smaller than a packet's output. |
 | `const PcmFormat& get_pcm_format() const` | Output PCM format (sample rate, channels, bit depth) after `OGG_VORBIS_DECODER_STREAM_INFO_READY`. |
@@ -226,9 +226,9 @@ Decoding 48 kHz stereo Ogg Vorbis (~128 kbit/s VBR), single stream:
 
 | Chip | Clock | Working buffers | Wall-clock (30s audio) | Per-task RTF | Throughput |
 | ---- | ----- | --------------- | ---------------------- | ------------ | ---------- |
-| ESP32 | 240 MHz | Internal RAM | 4.7s | 0.156 | 6.4x real-time |
-| ESP32-S3 | 240 MHz | PSRAM | 3.0s | 0.101 | 9.9x real-time |
-| ESP32-P4 (rev < 3.0) | 360 MHz | PSRAM | 1.9s | 0.062 | 16.1x real-time |
+| ESP32 | 240 MHz | Internal RAM | 3.8s | 0.126 | 7.9x real-time |
+| ESP32-S3 | 240 MHz | PSRAM | 1.9s | 0.063 | 15.8x real-time |
+| ESP32-P4 (rev < 3.0) | 360 MHz | PSRAM | 1.3s | 0.043 | 23.1x real-time |
 
 On the original ESP32, PSRAM access is much slower than internal SRAM, so the benchmark places decoder state and demuxer buffers in internal RAM (`CONFIG_MICRO_VORBIS_STATE_PREFER_INTERNAL=y`, `CONFIG_MICRO_VORBIS_OGG_DECODER_PREFER_INTERNAL=y`); the ESP32-S3 and ESP32-P4 leave them in PSRAM (the default) with negligible penalty.
 
@@ -236,22 +236,22 @@ The dual-core ESP32-S3 also scales across concurrent streams, each decoder insta
 
 | Concurrent tasks | Wall-clock (30s audio) | Per-task RTF | Throughput |
 | ---------------- | ---------------------- | ------------ | ---------- |
-| 1 | 3.0s | 0.101 | 9.9x real-time |
-| 2 (one per core) | 3.4s | 0.113 | 8.8x real-time each |
-| 3 | 6.4s | 0.213 | 4.7x real-time |
-| 4 | 7.7s | 0.255 | 3.9x real-time |
+| 1 | 1.9s | 0.063 | 15.8x real-time |
+| 2 (one per core) | 2.0s | 0.068 | 14.8x real-time each |
+| 3 | 3.9s | 0.130 | 7.7x real-time |
+| 4 | 5.4s | 0.179 | 5.6x real-time |
 
-Each stream decodes on a single thread. Running a second stream on the other core raises combined throughput to about 18x real-time, but the two cores share one PSRAM bus, so each task slows down under contention: two concurrent streams take 3.4s against 3.0s for one. See [examples/decode_benchmark/README.md](examples/decode_benchmark/README.md) for per-frame timing statistics, the test clip details, and instructions for running your own benchmark.
+Each stream decodes on a single thread. Running a second stream on the other core raises combined throughput to about 30x real-time, but the two cores share one PSRAM bus, so each task slows down under contention: two concurrent streams take 2.0s against 1.9s for one. See [examples/decode_benchmark/README.md](examples/decode_benchmark/README.md) for per-frame timing statistics, the test clip details, and instructions for running your own benchmark.
 
 ## Memory Usage
 
-Heap use depends heavily on the encoded file: sample rate, channel count, and the codebooks the encoder chose all move it. As a reference point, the 48kHz stereo ~128kbit/s clip in the [benchmark example](examples/decode_benchmark/README.md) draws about 38KB total (roughly 21KB internal RAM and 17KB PSRAM) for decoder state, codebook tables, demuxer buffers, and the output buffer combined. Smaller streams use less. Use PSRAM when internal RAM is insufficient.
+Heap use depends heavily on the encoded file: sample rate, channel count, and the codebooks the encoder chose all move it. As a reference point, the 48kHz stereo ~128kbit/s clip in the [benchmark example](examples/decode_benchmark/README.md) draws about 42KB total (roughly 25KB internal RAM and 17KB PSRAM) for decoder state, codebook tables, demuxer buffers, and the output buffer combined. Smaller streams use less. Use PSRAM when internal RAM is insufficient.
 
 | Allocation | Size | Notes |
 | ---------- | ---- | ----- |
 | `Decoder state` | ~7-51KB | Tremor state: block/setup decode arenas, including the per-channel synthesis buffers (blocksize/2 int32 per source channel, plus blocksize/4 int32 per decoded channel: every channel natively, only the output channels when downmixing, only the distinct source channels selected when selecting). ~6.7KB mono, ~13.1KB 44.1/48kHz stereo, ~51.3KB 7.1; scales with block size and channels |
 | `Demuxer buffers` | ~5-10KB typical | Ogg packet assembly (zero-copy when possible); starts at 1KB, grows on demand to a 128KB cap |
-| `Codebook tables` | ~5-20KB typical | Compact Huffman decode trees and quantized value arrays; scales with codebook complexity. Placed separately via `MICRO_VORBIS_CODEBOOK_MEMORY_PREFERENCE` |
+| `Codebook tables` | ~8-25KB typical | Compact Huffman decode trees, a 256-byte lookup table per residue value book, and quantized value arrays; scales with codebook complexity. Placed separately via `MICRO_VORBIS_CODEBOOK_MEMORY_PREFERENCE` |
 | `Output buffer` | User-provided | Typically 2-8KB for stereo |
 
 ## Advanced Features

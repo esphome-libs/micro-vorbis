@@ -116,9 +116,13 @@ typedef struct vorbis_info{
      (general placement policy), book_heap holds the codebook array and its
      decode tables (codebook placement policy, internal RAM by default). Both
      survive vorbis_info_clear_retain, so a later stream that fits them
-     allocates nothing. */
+     allocates nothing. So does table_heap, which holds the optional residue
+     tables (vorbis_info_build_tables) under the codebook placement policy,
+     except that _vorbis_setup_malloc may take back what the last stream left
+     in it. */
   vorbis_info_heap info_heap;
   vorbis_info_heap book_heap;
+  vorbis_info_heap table_heap;
 } vorbis_info;
 
 /* vorbis_dsp_state buffers the current vorbis audio
@@ -260,6 +264,11 @@ extern void     vorbis_info_clear_retain(vorbis_info *vi);
    buffer it finds, so the arena can never be in use twice. A NULL buffer or
    zero size lends nothing. */
 extern void     vorbis_info_lend_scratch(vorbis_info *vi,void *buf,long size);
+/* microVorbis: build the optional residue lookup tables, in table_heap.
+   Call it once the setup header is parsed and the DSP state and block are
+   initialized: the tables only save time, so they must not take memory that
+   those need. A table that can't be allocated is left out. */
+extern void     vorbis_info_build_tables(vorbis_info *vi);
 
 /* microVorbis: vorbis_block_init and vorbis_synthesis_init_ex take a zeroed
    struct or one left by the matching clear call. The _retain clears reset the
@@ -301,18 +310,18 @@ extern int      vorbis_synthesis_blockin(vorbis_dsp_state *v,vorbis_block *vb);
 
 /* microVorbis: lowmem synthesis readout API (replaces vorbis_synthesis_pcmout,
    which returned planar pointers directly into arena-owned history buffers).
-   Reconstruction is deferred to readout time via mdct_unroll_lap(); the caller
-   pulls one channel's worth of samples at a time into its own buffer. */
+   Reconstruction is deferred to readout time via mdct_unroll_lap(), which
+   writes one channel at a time straight into the caller's PCM buffer. */
 
 /* Pending finalized samples not yet consumed by vorbis_synthesis_read. */
 extern int      vorbis_synthesis_pcmavail(vorbis_dsp_state *v);
 
-/* Reconstruct up to `samples` pending samples of channel ch into out (raw
-   s7.24 int32, stride 1). Non-consuming: repeated calls return the same data
+/* Reconstruct up to `samples` pending samples of channel ch as 16-bit PCM into
+   out[0], out[stride], out[2*stride]... Non-consuming: repeated calls return the same data
    until vorbis_synthesis_read advances the readout window, so a caller can
    read the window in pieces, across calls, and resume where it stopped. Returns
    the count written, or OV_EINVAL for an out-of-range or non-kept channel. */
-extern int      vorbis_synthesis_lapout(vorbis_dsp_state *v,int ch,ogg_int32_t *out,int samples);
+extern int      vorbis_synthesis_lapout(vorbis_dsp_state *v,int ch,ogg_int16_t *out,int stride,int samples);
 
 extern int      vorbis_synthesis_read(vorbis_dsp_state *v,int samples);
 extern long     vorbis_packet_blocksize(vorbis_info *vi,ogg_packet *op);

@@ -193,7 +193,7 @@ int vorbis_block_init(vorbis_dsp_state *v, vorbis_block *vb){
     arena=NULL;
   }
   if(!arena){
-    arena=_ogg_malloc(arena_size);
+    arena=_vorbis_setup_malloc(v->vi,arena_size,0);
     if(!arena) return -1;
     capacity=arena_size;
   }
@@ -358,7 +358,7 @@ static int _vds_init(vorbis_dsp_state *v,vorbis_info *vi,const unsigned char *ke
     v->setup_arena_capacity=0;
   }
   if(!v->setup_arena_data){
-    v->setup_arena_data=_ogg_malloc(arena_need);
+    v->setup_arena_data=_vorbis_setup_malloc(vi,arena_need,0);
     if(!v->setup_arena_data)
       return -1;
     v->setup_arena_capacity=arena_need;
@@ -638,13 +638,15 @@ int vorbis_synthesis_pcmavail(vorbis_dsp_state *v){
   return (v->out_begin>-1 && v->out_begin<v->out_end) ? v->out_end-v->out_begin : 0;
 }
 
-/* Reconstruct up to `samples` pending samples of channel ch into out. Runs
+/* Reconstruct up to `samples` pending samples of channel ch into out, one
+   every `stride` elements, as 16-bit PCM. Runs
    the deferred iMDCT tail + window + overlap-add (mdct_unroll_lap) against
    vd->work[ch] (current block) and vd->mdctright[ch] (previous block's
    tail); non-consuming, so a caller can read the window in pieces, one
    vorbis_synthesis_read per piece, and resume where it stopped (e.g. when
    the output buffer holds less than the whole window). */
-int vorbis_synthesis_lapout(vorbis_dsp_state *v,int ch,ogg_int32_t *out,int samples){
+int vorbis_synthesis_lapout(vorbis_dsp_state *v,int ch,ogg_int16_t *out,
+			    int stride,int samples){
   vorbis_info *vi=v->vi;
   codec_setup_info *ci=(codec_setup_info *)vi->codec_setup;
   private_state *b=(private_state *)v->backend_state;
@@ -661,7 +663,7 @@ int vorbis_synthesis_lapout(vorbis_dsp_state *v,int ch,ogg_int32_t *out,int samp
 		  (int)v->lW,(int)v->W,
 		  v->work[ch],v->mdctright[ch],
 		  (const LOOKUP_T *)b->window[0],(const LOOKUP_T *)b->window[1],
-		  out,1,
+		  out,stride,
 		  v->out_begin,v->out_begin+n);
   return(n);
 }

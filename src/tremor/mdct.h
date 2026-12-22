@@ -48,16 +48,15 @@ extern void mdct_shift_right(int n, DATA_TYPE *in, DATA_TYPE *right);
    transform (in, right) against the previous block's tail, writing
    samples [start,end) of the current frame to out at stride step.
    lW/W select the previous/current block's window per side; w0/w1
-   are the short/long window tables. Emits raw s7.24 fixed-point
-   samples; the caller is responsible for rounding and clipping to
-   the output sample width. */
+   are the short/long window tables. Rounds the s7.24 result to
+   nearest and clips it to 16 bits. */
 extern void mdct_unroll_lap(int n0, int n1,
                              int lW, int W,
                              DATA_TYPE *in,
                              DATA_TYPE *right,
                              const LOOKUP_T *w0,
                              const LOOKUP_T *w1,
-                             ogg_int32_t *out,
+                             ogg_int16_t *out,
                              int step,
                              int start,
                              int end);

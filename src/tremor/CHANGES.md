@@ -85,17 +85,18 @@ from lowmem's chained-buffer reader.
 
 `codebook.h` is lowmem's (the `codebook` struct with `dec_table`,
 `dec_nodeb`, `dec_leafw`, `dec_maxlength`, `q_min`/`q_del`/`q_bits`/`q_pack`,
-`dec_type`). `codebook.c` is lowmem's design with the hardening and
-performance changes listed below.
+`dec_type`) plus the `packed_*` fields of the residue path. `codebook.c` is
+lowmem's design with the hardening and performance changes listed below.
 
 - `vorbis_book_unpack` parses the codebook header and builds the final decode
   structures in one pass. There is no `static_codebook`, no `sharedbook.c`,
   and the bitstream `lengthlist` exists only transiently during unpack.
 - The Huffman tree is a packed `dec_table` with a per-book node size
   (`dec_nodeb`: 1/2/4 bytes) and leaf width (`dec_leafw`), decoded by a
-  tree walk in `decode_packed_entry_number`. There is no first-table
-  acceleration and no precomputed `valuelist`; values are dequantized on the
-  fly (`dec_type` 1/2/3) from constants computed once at unpack.
+  tree walk in `decode_packed_entry_number`. Only residue value books have a
+  lookup table in front of it (see "Packed-value residue path" below). There
+  is no precomputed `valuelist`; values are dequantized on the fly
+  (`dec_type` 1/2/3) from constants computed once at unpack.
 - `codec_internal.h` holds a single heap-allocated `codebook *book_param`
   flat array (allocated in `_vorbis_unpack_books`, `info.c`) instead of
   master's `static_codebook *book_param[256]` plus `codebook *fullbooks`.
@@ -166,12 +167,12 @@ commits `28965ede` and `a629068d`):
 - **`dec_type 3` index bound**: `decode_map_apply` rejects
   `entry >= used_entries` before using the entry as an index into the packed
   `q_val` array. Types 1 and 2 use the entry as packed bits, not an index.
-- **Decode-path vector scratch off the stack**: the per-vector `v` scratch in
-  `vorbis_book_decodevs_add`, `vorbis_book_decodev_add`,
-  `vorbis_book_decodev_set`, and `vorbis_book_decodevv_add` is a fixed
-  32-value stack buffer (`DECODE_VEC_STACK`; real encoders emit `dim <= 8`)
-  with a checked heap fallback freed on all paths, instead of
-  `alloca(4*dim)` (`dim` can reach 65535 from a crafted book).
+- **Fixed decode-path vector scratch**: `vorbis_book_decodevs_add`,
+  `vorbis_book_decodev_add`, `vorbis_book_decodev_set`, and
+  `vorbis_book_decodevv_add` dequantize a vector in pieces of up to 32 values
+  (`DECODE_VEC_PIECE`) on the stack, instead of using `alloca(4*dim)` (`dim`
+  can reach 65535 from a crafted book). Decoding therefore never allocates.
+  Real encoders emit `dim <= 8`, which is one piece.
 - **Tree-walk fall-off forces end-of-packet**: when
   `decode_packed_entry_number` uses all `dec_maxlength` bits without reaching
   a leaf it calls `oggpack_seteop` rather than relying on the trailing
@@ -195,6 +196,28 @@ commits `28965ede` and `a629068d`):
   byte-vs-short branch in the `dec_type 2` path is hoisted out of the
   per-dimension loop with pre-typed pointers, and the `dec_type 3` path uses
   typed pointer arithmetic instead of `void *` arithmetic.
+- **Packed-value residue path** (`codebook.c`, `res012.c`): residue books of
+  real streams are `dec_type 1` with a scale that reduces to `add + q*del`.
+  `vorbis_book_init_packed` precomputes that scale, and `_add_packed` decodes
+  such books in one loop: the bit position stays in a register, and values
+  are added straight to the output instead of through a vector buffer. It has
+  variants for one plane, two planes, and any channel count. Codewords within
+  the last words of the packet, and any without a leaf, go through
+  `decode_map_apply` as before, so end-of-packet behavior is unchanged.
+  A 64-entry first-level table per such book (256 bytes, from the table heap)
+  resolves codewords of up to 6 bits in one load; longer ones continue the
+  tree walk from the node it gives. Books with more than 28 bits of values per
+  vector get no table and use the general path. `vorbis_info_build_tables`
+  (`info.c`) builds the tables, only for the stage books of residue types 1
+  and 2, after the DSP state and block are initialized: they are optional, so
+  they must not take memory that those need, and one that can't be allocated
+  is left out. Output is bit-identical, with
+  one exception where `long` is 32 bits: the general path takes a 32-bit
+  codeword ending in a 1 for the end of the packet, and this one decodes it.
+  No known encoder writes residue codewords that long.
+- **Unused residue stages are skipped** (`res012.c`): the first stage records
+  which stages the packet's partitions use, and later stages none of them use
+  are not scanned.
 - **Codebook-specific memory placement**: `book_param`, `dec_table`, and
   `q_val` come from the `vorbis_info` book heap (see Setup heaps below),
   whose blocks are allocated through `_ogg_codebook_malloc`, which on ESP-IDF
@@ -218,7 +241,7 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 - **`mdct_unroll_lap`** reconstructs, windows, and overlap-adds the current
   half-transform against the previous block's saved tail, writing
   `[start,end)` samples of the frame at the given stride. It runs once per
-  readout chunk from `vorbis_synthesis_lapout()`, so a read split across calls
+  channel and output call from `vorbis_synthesis_lapout()`, so a read split across calls
   reconstructs each sample once, at any `[start,end)` within the frame.
 - **Two fixes relative to lowmem** (`mdct.c`):
   - `mdct_unroll_lap`'s cross-lap for the negated-mirror region computes
@@ -242,15 +265,20 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   doubling the result, keeping one more bit per product. This adds one
   negate per twiddle pair, needs `|a|,|b| < 2^30` (64x full scale), and
   raises PSNR against libvorbis by 3 to 4 dB on every stream.
-- **Counted loops in `mdct_butterfly_generic`**: both halves count
-  `1024/step` iterations instead of comparing `T` against the table end.
+- **`mdct_bitreverse` uses a 6-bit table**: lowmem reverses all 12 index bits
+  for every pair with three lookups. The fork's loop reverses only the low
+  six; the rest are fixed for a run of 64 pairs. Same permutation.
+- **Counted loops in `mdct_butterfly_generic` and `presymmetry`**: the
+  butterfly halves count `1024/step` iterations instead of comparing `T`
+  against the table end, and the presymmetry passes count `n/16` instead of
+  comparing `aX`.
   GCC then emits Xtensa zero-overhead loops, and the freed register keeps
   the unbiased cross products from spilling in `presymmetry`. Output is
   bit-identical.
-- **Raw fixed-point readout**: `mdct_unroll_lap` emits s7.24 `int32` samples
-  instead of lowmem's `CLIP_TO_15` 16-bit output. Rounding and clipping live
-  in the wrapper (`clip_to_16()` in `ogg_vorbis_decoder.cpp`), which needs
-  the extra precision to round-to-nearest.
+- **Rounded 16-bit readout**: `mdct_unroll_lap` writes 16-bit samples as
+  lowmem's does, but `pcm16()` rounds to nearest where `CLIP_TO_15(x>>9)`
+  floors. Its loops are counted and the clip is plain compares, so GCC can
+  emit Xtensa zero-overhead loops.
 - **`work`/`mdctright` buffers** (`ivorbiscodec.h`, `block.c`, `mapping0.c`,
   `synthesis.c`): `vorbis_dsp_state::work[i]` is a `blocksizes[1]/2` `int32`
   plane per channel that `mapping0_inverse` writes the floor-applied spectrum
@@ -265,8 +293,9 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   reconstructs one channel into a caller-supplied buffer without consuming.
   `vorbis_synthesis_read()` is the only consuming call. This split is the
   fork's; master has `vorbis_synthesis_pcmout` (plane passback), lowmem has
-  `vorbis_dsp_pcmout` (count-and-write in one call). The wrapper strip-mines
-  readout in fixed 64-sample chunks (`LAPOUT_CHUNK`).
+  `vorbis_dsp_pcmout` (count-and-write in one call). The `stride` argument
+  lets the wrapper have each channel written straight into its interleaved
+  output.
 - **`mdct_shift_right` placement** (`synthesis.c`): `_vorbis_synthesis1`
   calls it for each kept channel after every header-parse `OV_EBADPACKET`
   check has passed and before the mapping inverse overwrites `vd->work[]`,
@@ -359,12 +388,16 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
     zeroed or cleared `vorbis_dsp_state`.
 - **Setup heaps in `vorbis_info`** (`ivorbiscodec.h`, `info.c`,
   `codec_internal.h`, `codebook.c`, `floor0.c`, `floor1.c`, `res012.c`,
-  `mapping0.c`): everything the headers parse into comes from two bump heaps
+  `mapping0.c`): everything the headers parse into comes from bump heaps
   instead of individual allocations. `info_heap` serves `codec_setup` and
   the mode, mapping, floor, and residue structs and arrays
   (`_vorbis_info_alloc`/`_calloc`, general placement); `book_heap` serves
   `book_param`, `dec_table`, and `q_val` (`_vorbis_book_alloc`/`_calloc`,
-  codebook placement). The setup size is not known before the header is
+  codebook placement). A third, `table_heap`, serves the optional residue
+  tables (`_vorbis_table_alloc`, codebook placement). It is kept and merged like
+  the others, but the arenas, the codebook scratch, and the other two heaps
+  allocate through `_vorbis_setup_malloc`, which on failure frees the tables
+  the last stream left there and tries again. The setup size is not known before the header is
   parsed, so an allocation bumps the heap's chunk when it fits and otherwise
   gets its own block of exactly its size. Nothing is freed on its own:
   `vorbis_info_clear` frees the chunk and blocks, and
@@ -527,6 +560,10 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   the commented-out `_analysis_output` scaffolding are absent (the counter's
   non-atomic increment was a data race across concurrent decoder instances),
   as is the `<stdio.h>` include they needed.
+- **Channel decoupling is its own function** (`mapping0_decouple` in
+  `mapping0.c`), so that its loop does not compete with `mapping0_inverse` for
+  registers. It copies the magnitude when the angle is zero, as it is for most
+  bins; the output is the same.
 - **`res012.c`**: master's `#ifdef TRAIN_RES` block is absent (it referenced
   a `training_data` member that never existed on this struct).
 - **`floor0.c`**: `vorbis_lsp_to_curve` is `static`. The floor 0 curve math
@@ -536,7 +573,9 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   `ly` clamped to `[0,255]`) where both upstream branches multiply by the raw
   dB index (`out[j] *= ly`). Spec-valid streams never run this loop (post
   `X=n` is always present, so `hx == n`); it fixes the output for degenerate
-  floor configs where `hx < n`.
+  floor configs where `hx < n`. `render_line` has a separate loop for lines
+  with a slope below one, which reloads the gain only when it changes and
+  skips zero bins; the output is the same.
 - **`mdct.h`**: `mdct_backward` has no `out` parameter; `mdct_forward` is not
   declared; `mdct_shift_right` and `mdct_unroll_lap` are.
 - **`ivorbiscodec.h`**: no encoder-only declarations (`vorbis_comment_add`,
@@ -619,10 +658,10 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 | `CHANGES.md` | New: this document |
 | `COPYING` | Upstream license text; header gains Tremor and libogg attribution lines |
 | `registry.{c,h}`, `lsp_lookup.h`, `mdct_lookup.h`, `window_lookup.h` | Byte-identical to master |
-| `codebook.h` | Lowmem's, apart from the include path and `vorbis_book_unpack`'s `vorbis_info *` parameter (for the unpack scratch) |
+| `codebook.h` | Lowmem's, apart from the include path and `vorbis_book_unpack`'s `vorbis_info *` parameter (for the unpack scratch), the `packed_*` fields, and `RESIDUE_POINT` |
 | `codebook.c` | Lowmem's design plus the hardening, performance, and UB changes above; unpack scratch in `vorbis_info::book_scratch`; codebook tables from the book heap |
 | `codec_internal.h` | Master's, with a single heap `codebook *book_param`, the eight setup tables as right-sized pointers under `VI_SETUP_MAX`, and the setup-heap allocator declarations |
-| `mdct.c` | Lowmem's half-block transform plus `mdct_shift_right`/`mdct_unroll_lap`; two fixes vs lowmem; raw s7.24 output; `const LOOKUP_T *` table pointers |
+| `mdct.c` | Lowmem's half-block transform plus `mdct_shift_right`/`mdct_unroll_lap`; two fixes vs lowmem; rounded 16-bit output; `const LOOKUP_T *` table pointers |
 | `mdct.h` | In-place `mdct_backward` signature; no `mdct_forward`; declares `mdct_shift_right`/`mdct_unroll_lap` |
 | `block.{c,h}` | Block arena and DSP setup arena with their sizing functions; `ARENA_STACK`; `vorbis_synthesis_init_ex`; `pcmavail`/`lapout`/`read` readout; bookkeeping-only `blockin` with hardened granule trim; `work`/`mdctright` allocation; `vorbis_synthesis_set_mix`; `_clear_retain` variants; `_vds_init` drops a lent codebook scratch |
 | `synthesis.c` | Master's, plus the `mode >= ci->modes` guards in `_vorbis_synthesis1` and `vorbis_packet_blocksize`, the `ilog(modes - 1)` mode-field width in `vorbis_packet_blocksize`, and the kept-channel `mdct_shift_right` loop in `_vorbis_synthesis1` |

@@ -18,6 +18,8 @@
 #define _vorbis_book_calloc mvorbis__vorbis_book_calloc
 #define _vorbis_info_alloc mvorbis__vorbis_info_alloc
 #define _vorbis_info_calloc mvorbis__vorbis_info_calloc
+#define _vorbis_setup_malloc mvorbis__vorbis_setup_malloc
+#define _vorbis_table_alloc mvorbis__vorbis_table_alloc
 #define _vorbis_window mvorbis__vorbis_window
 #define floor0_exportbundle mvorbis_floor0_exportbundle
 #define floor1_exportbundle mvorbis_floor1_exportbundle
@@ -49,9 +51,11 @@
 #define vorbis_book_decodev_set mvorbis_vorbis_book_decodev_set
 #define vorbis_book_decodevs_add mvorbis_vorbis_book_decodevs_add
 #define vorbis_book_decodevv_add mvorbis_vorbis_book_decodevv_add
+#define vorbis_book_init_packed mvorbis_vorbis_book_init_packed
 #define vorbis_book_unpack mvorbis_vorbis_book_unpack
 #define vorbis_dsp_clear mvorbis_vorbis_dsp_clear
 #define vorbis_dsp_clear_retain mvorbis_vorbis_dsp_clear_retain
+#define vorbis_info_build_tables mvorbis_vorbis_info_build_tables
 #define vorbis_info_clear mvorbis_vorbis_info_clear
 #define vorbis_info_clear_retain mvorbis_vorbis_info_clear_retain
 #define vorbis_info_init mvorbis_vorbis_info_init

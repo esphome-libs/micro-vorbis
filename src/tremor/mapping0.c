@@ -243,6 +243,37 @@ static void mapping0_spectral_mix(vorbis_dsp_state *vd,int bins){
   }
 }
 
+/* Undo square polar coupling. Out of line so the loop gets registers of its
+   own instead of competing with mapping0_inverse's. */
+static __attribute__((noinline))
+void mapping0_decouple(ogg_int32_t *pcmM,ogg_int32_t *pcmA,int n){
+  do{
+    ogg_int32_t mag=*pcmM;
+    ogg_int32_t ang=*pcmA;
+
+    if(!ang){
+      /* most bins: both channels are mag, whichever branch is taken below */
+      *pcmA=mag;
+    }else if(mag>0){
+      if(ang>0){
+	*pcmA=mag-ang;
+      }else{
+	*pcmA=mag;
+	*pcmM=mag+ang;
+      }
+    }else{
+      if(ang>0){
+	*pcmA=mag+ang;
+      }else{
+	*pcmA=mag;
+	*pcmM=mag-ang;
+      }
+    }
+    pcmM++;
+    pcmA++;
+  }while(--n);
+}
+
 static int mapping0_inverse(vorbis_block *vb,vorbis_look_mapping *l){
   vorbis_dsp_state     *vd=vb->vd;
   vorbis_info          *vi=vd->vi;
@@ -319,27 +350,7 @@ static int mapping0_inverse(vorbis_block *vb,vorbis_look_mapping *l){
     ogg_int32_t *pcmM=vd->work[info->coupling_mag[i]];
     ogg_int32_t *pcmA=vd->work[info->coupling_ang[i]];
 
-    for(j=0;j<n/2;j++){
-      ogg_int32_t mag=pcmM[j];
-      ogg_int32_t ang=pcmA[j];
-
-      if(mag>0)
-	if(ang>0){
-	  pcmM[j]=mag;
-	  pcmA[j]=mag-ang;
-	}else{
-	  pcmA[j]=mag;
-	  pcmM[j]=mag+ang;
-	}
-      else
-	if(ang>0){
-	  pcmM[j]=mag;
-	  pcmA[j]=mag+ang;
-	}else{
-	  pcmA[j]=mag;
-	  pcmM[j]=mag-ang;
-	}
-    }
+    mapping0_decouple(pcmM,pcmA,(int)(n/2));
   }
 
   /* compute and apply spectral envelope */

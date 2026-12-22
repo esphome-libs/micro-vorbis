@@ -28,6 +28,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
 #include <ogg/ogg.h>
 #include "ivorbiscodec.h"
 #include "codebook.h"
@@ -228,7 +229,7 @@ static int _make_words(char *l,long n,ogg_uint32_t *r,long rn,long quantvals,
     /* reject an underpopulated tree.  Its unfilled child slots stay 0,
        so they point back at the root; decode_packed_entry_number can then
        loop on that cycle, use up the dec_maxlength bits without hitting a
-       leaf, and return a bad entry with EOP unset (which decode_map_apply
+       leaf, and return a bad entry with EOP unset (which decode_map_entry
        can't catch).  One used entry is the exception: a single codeword
        that needn't fill the tree.  master's sharedbook.c had this check;
        the lowmem rewrite dropped it. */
@@ -438,11 +439,11 @@ static int _book_scratch_reserve(vorbis_info *vi,long keep,long need){
   }
   if(vi->book_scratch_hint>need){
     size=vi->book_scratch_hint;
-    p=(char *)_ogg_malloc(size);
+    p=(char *)_vorbis_setup_malloc(vi,size,0);
   }
   if(!p){
     size=need;
-    p=(char *)_ogg_malloc(size);
+    p=(char *)_vorbis_setup_malloc(vi,size,0);
     if(!p)return -1;
   }
   if(keep>0)memcpy(p,vi->book_scratch,keep);
@@ -472,8 +473,8 @@ static int _book_scratch_layout(vorbis_info *vi,codebook *s,long qv_bytes,
   return 0;
 }
 
-/* microVorbis: dec_table and q_val live in the vorbis_info's book heap and are
-   released with it, so clearing a book only resets the struct */
+/* microVorbis: dec_table and q_val live in the vorbis_info's book heap and
+   packed_first in its table heap, and are released with them, so clearing a book only resets the struct */
 void vorbis_book_clear(codebook *b){
   memset(b,0,sizeof(*b));
 }
@@ -889,57 +890,75 @@ static inline int decode_map_ctx_init(decode_map_ctx *ctx,
   return(0);
 }
 
-static inline int decode_map_apply(const decode_map_ctx *ctx,
-                                   codebook *s, oggpack_buffer *b,
-                                   ogg_int32_t *v){
-  ogg_uint32_t entry = decode_packed_entry_number(s, b);
-  int i;
+/* Read one codeword. Returns 0 and its entry, or -1 at the end of the packet. */
+static inline int decode_map_entry(const decode_map_ctx *ctx,codebook *s,
+                                   oggpack_buffer *b,ogg_uint32_t *entry){
+  *entry=decode_packed_entry_number(s, b);
   if(oggpack_eop(b))return(-1);
+  if(ctx->dec_type==0)return(-1); /* no values */
+  /* entry is a scalar index into the packed value array (q_pack bytes per
+     used entry) for type 3, not packed bits as in types 1/2.
+     decode_packed_entry_number forces EOP on a tree-walk fall-through, so the
+     0xffffffff sentinel is already caught by the oggpack_eop check above; this
+     bound is kept as a defensive net that stops any out-of-range index from
+     reading q_val past its end. */
+  if(ctx->dec_type==3 && *entry>=(ogg_uint32_t)s->used_entries)return(-1);
+  return 0;
+}
+
+/* The vorbis_book_decodev* functions below dequantize a vector in pieces of up
+   to this many values, on the stack. book->dim is a 16-bit field bounded only
+   by _ilog(dim)+_ilog(entries)<=24 at unpack, so a crafted codebook can claim
+   dim up to 65535, far too much for a small task's stack, and a heap buffer
+   could fail to allocate in the middle of a packet. Real encoders emit small
+   dims (libvorbis residue/floor book templates: dim<=8), so their vectors are
+   always one piece. */
+#define DECODE_VEC_PIECE 32
+
+/* Dequantize values k to k+c-1 of entry's vector into v. *last carries the
+   running sum of a sequence_p book between pieces; it starts at 0. */
+static inline void decode_map_apply(const decode_map_ctx *ctx,
+                                    ogg_uint32_t entry,int k,int c,
+                                    ogg_int32_t *v,ogg_int32_t *last){
+  int i;
 
   /* unpack entry into raw values */
   switch(ctx->dec_type){
   case 1:{
+    /* all values fit in one word, so there is only one piece and k is 0 */
     ogg_uint32_t e = entry;
     int mask = ctx->mask1, bits = ctx->q_bits;
-    for(i=0;i<ctx->dim;i++){
+    for(i=0;i<c;i++){
       v[i]=e&mask;
       e>>=bits;
     }
     break;
   }
   case 2:{
+    /* q_pack*dim<=32, so a second piece exists only when q_pack is 0 */
     ogg_uint32_t e = entry;
     int mask = ctx->mask2, pack = ctx->q_pack;
     if(ctx->q_bits_le8){
       const unsigned char *qv = (const unsigned char *)ctx->q_val;
-      for(i=0;i<ctx->dim;i++){ v[i]=qv[e&mask]; e>>=pack; }
+      for(i=0;i<c;i++){ v[i]=qv[e&mask]; e>>=pack; }
     }else{
       const ogg_uint16_t *qv = (const ogg_uint16_t *)ctx->q_val;
-      for(i=0;i<ctx->dim;i++){ v[i]=qv[e&mask]; e>>=pack; }
+      for(i=0;i<c;i++){ v[i]=qv[e&mask]; e>>=pack; }
     }
     break;
   }
-  case 3:{
-    /* entry is a scalar index into the packed value array (q_pack bytes per
-       used entry), not packed bits as in types 1/2. decode_packed_entry_number
-       now forces EOP on a tree-walk fall-through, so the 0xffffffff sentinel
-       is already caught by the oggpack_eop check above; this bound is kept as
-       a defensive net that stops any out-of-range index from reading q_val
-       past its end. */
-    if(entry>=(ogg_uint32_t)s->used_entries)return(-1);
+  default:{ /* 3; decode_map_entry rejects 0 */
     if(ctx->q_bits_le8){
       const unsigned char *ptr =
-        (const unsigned char *)ctx->q_val + (long)entry * ctx->q_pack;
-      for(i=0;i<ctx->dim;i++) v[i]=ptr[i];
+        (const unsigned char *)ctx->q_val + (long)entry * ctx->q_pack + k;
+      for(i=0;i<c;i++) v[i]=ptr[i];
     }else{
       const ogg_uint16_t *ptr =
-        (const ogg_uint16_t *)((char *)ctx->q_val + (long)entry * ctx->q_pack);
-      for(i=0;i<ctx->dim;i++) v[i]=ptr[i];
+        (const ogg_uint16_t *)((char *)ctx->q_val + (long)entry * ctx->q_pack) + k;
+      for(i=0;i<c;i++) v[i]=ptr[i];
     }
     break;
   }
-  default:
-    return -1;
   }
 
   /* dequantize */
@@ -947,28 +966,279 @@ static inline int decode_map_apply(const decode_map_ctx *ctx,
     ogg_int32_t add = ctx->add, del = ctx->q_del;
     int shiftM = ctx->shiftM;
     if(shiftM>0)
-      for(i=0;i<ctx->dim;i++)
+      for(i=0;i<c;i++)
 	v[i]= add + ((v[i] * del) >> shiftM);
     else
-      for(i=0;i<ctx->dim;i++)
+      for(i=0;i<c;i++)
 	v[i]= add + (ogg_int32_t)((ogg_uint32_t)(v[i] * del) << -shiftM);
 
-    if(ctx->q_seq)
-      for(i=1;i<ctx->dim;i++)
-	v[i]+=v[i-1];
+    if(ctx->q_seq){
+      ogg_int32_t sum = *last;
+      for(i=0;i<c;i++){
+	sum+=v[i];
+	v[i]=sum;
+      }
+      *last=sum;
+    }
   }
+}
 
+/* ---- packed-value residue path ------------------------------------------
+   Residue books of real streams hold their values packed in the leaf
+   (dec_type 1), and dequantizing one is a multiply and an add. For those
+   books _add_packed replaces the per-vector oggpack_look/oggpack_adv calls
+   and the copy through a vector buffer with one loop. It handles only
+   codewords that lie well inside the packet; the general loop decodes the
+   rest, including every end-of-packet and corrupt-codeword case.
+
+   Each such book has a first-level table indexed by the next
+   PACKED_FIRST_BITS bits of the packet. If a codeword fits in them, its entry
+   is PACKED_LEAF | length<<PACKED_VALUE_BITS | leaf; otherwise it is the tree
+   node those bits lead to. */
+#define PACKED_FIRST_BITS 6
+#define PACKED_FIRST_SIZE (1<<PACKED_FIRST_BITS)
+#define PACKED_VALUE_BITS 28 /* leaves 3 bits for a length of 1 to 6 */
+#define PACKED_LEAF 0x80000000UL
+
+static int _packed_walk(const codebook *book,ogg_uint32_t bits,int i,int read,
+			ogg_uint32_t chase,ogg_uint32_t *leaf);
+
+/* Precompute the scale and the first-level table if the book qualifies. A
+   book left without a table still decodes, through the general loop, so a
+   failed allocation is not an error. */
+void vorbis_book_init_packed(codebook *s,vorbis_info *vi){
+  decode_map_ctx ctx;
+  ogg_uint32_t *first;
+  int i;
+  if(s->packed_first)return;
+  /* a tree with one used entry is not fully populated, so its walk can only
+     be trusted for the one codeword */
+  if(s->dec_type!=1 || s->q_seq || s->used_entries<2)return;
+  /* wider leaves would run into the length field */
+  if(s->q_bits*s->dim>PACKED_VALUE_BITS)return;
+  if(decode_map_ctx_init(&ctx,s,RESIDUE_POINT))return;
+  if(ctx.shiftM>0){
+    /* v*del>>shift equals v*(del>>shift) only if no set bit is shifted out */
+    if((ogg_uint32_t)s->q_del&((1UL<<ctx.shiftM)-1))return;
+    s->packed_del=(ogg_uint32_t)(s->q_del>>ctx.shiftM);
+  }else
+    s->packed_del=(ogg_uint32_t)s->q_del<<-ctx.shiftM;
+  s->packed_add=(ogg_uint32_t)ctx.add;
+
+  first=(ogg_uint32_t *)_vorbis_table_alloc(vi,PACKED_FIRST_SIZE*(long)sizeof(*first));
+  if(!first)return;
+  for(i=0;i<PACKED_FIRST_SIZE;i++){
+    ogg_uint32_t e;
+    int len=_packed_walk(s,i,0,PACKED_FIRST_BITS,0,&e);
+    first[i]=len?PACKED_LEAF|(ogg_uint32_t)len<<PACKED_VALUE_BITS|e:e;
+  }
+  s->packed_first=first;
+}
+
+/* A position in the packet as one bit offset from a word-aligned base. A
+   read at pos<end returns 32 valid bits and touches nothing past the packet.
+   On ESP targets the base is b->ptr rounded down, so near the start of an
+   unaligned packet the first word can include up to three bytes before it.
+   That is harmless, and the same as in bitwise.c: an aligned load stays in a
+   word that also holds packet bytes, and the shift drops the others. */
+typedef struct {
+  const unsigned char *base;
+  long pos;
+  long end;
+} packed_reader;
+
+static inline __attribute__((always_inline))
+void _packed_open(packed_reader *r,const oggpack_buffer *b){
+#if defined(__XTENSA__) || defined(__riscv)
+  long skew=(long)((uintptr_t)b->ptr&3);
+#else
+  long skew=0; /* _packed_look reads bytes, so any address will do */
+#endif
+  r->base=b->ptr-skew;
+  r->pos=skew*8+b->endbit;
+  /* b->ptr is NULL once a read has overrun the packet */
+  r->end=b->ptr?(((b->storage-b->endbyte+skew)>>2)-1)*32:0;
+}
+
+static inline __attribute__((always_inline))
+void _packed_close(const packed_reader *r,oggpack_buffer *b,long pos){
+  unsigned char *p=(unsigned char *)r->base+(pos>>3);
+  b->endbyte+=p-b->ptr;
+  b->ptr=p;
+  b->endbit=(int)(pos&7);
+}
+
+static inline __attribute__((always_inline))
+ogg_uint32_t _packed_look(const unsigned char *base,long pos){
+  const unsigned char *p=base+((pos>>5)<<2);
+#if defined(__XTENSA__) || defined(__riscv)
+  ogg_uint32_t w0=((const ogg_uint32_t *)p)[0];
+  ogg_uint32_t w1=((const ogg_uint32_t *)p)[1];
+#else
+  ogg_uint32_t w0=p[0]|(ogg_uint32_t)p[1]<<8|(ogg_uint32_t)p[2]<<16|(ogg_uint32_t)p[3]<<24;
+  ogg_uint32_t w1=p[4]|(ogg_uint32_t)p[5]<<8|(ogg_uint32_t)p[6]<<16|(ogg_uint32_t)p[7]<<24;
+#endif
+#ifdef __XTENSA__
+  ogg_uint32_t r;
+  __asm__("ssr %3\n\t" /* uses the low five bits of pos */
+          "src %0, %2, %1\n\t"
+          : "=r"(r)
+          : "r"(w0), "r"(w1), "r"(pos));
+  return r;
+#else
+  return (w0>>(pos&31))|((w1<<1)<<(31-(pos&31)));
+#endif
+}
+
+/* Walk the decode tree through `bits`, a codeword's first `read` bits,
+   starting at node `chase` with i of them already used (0 and 0 for the
+   root). Returns the codeword's length and stores its leaf in *leaf, or
+   returns 0 and stores the node reached. Same node formats as
+   decode_packed_entry_number. */
+static __attribute__((noinline))
+int _packed_walk(const codebook *book,ogg_uint32_t bits,int i,int read,
+		 ogg_uint32_t chase,ogg_uint32_t *leaf){
+  bits>>=i;
+  if(book->dec_nodeb==4){
+    const ogg_uint32_t *t=(const ogg_uint32_t *)book->dec_table;
+    for(;i<read;i++,bits>>=1){
+      chase=t[chase*2+(bits&1)];
+      if(chase&0x80000000UL){*leaf=chase&0x7fffffffUL;return i+1;}
+    }
+  }else if(book->dec_leafw==1){
+    if(book->dec_nodeb==1){
+      const unsigned char *t=(const unsigned char *)book->dec_table;
+      for(;i<read;i++,bits>>=1){
+	chase=t[chase*2+(bits&1)];
+	if(chase&0x80UL){*leaf=chase&0x7fUL;return i+1;}
+      }
+    }else{
+      const ogg_uint16_t *t=(const ogg_uint16_t *)book->dec_table;
+      for(;i<read;i++,bits>>=1){
+	chase=t[chase*2+(bits&1)];
+	if(chase&0x8000UL){*leaf=chase&0x7fffUL;return i+1;}
+      }
+    }
+  }else{
+    /* two-word leaves: the second word follows the node, after the other
+       branch's when that is a leaf too */
+    if(book->dec_nodeb==1){
+      const unsigned char *t=(const unsigned char *)book->dec_table;
+      for(;i<read;i++,bits>>=1){
+	int bit=bits&1;
+	ogg_uint32_t next=t[chase+bit];
+	if(next&0x80UL){
+	  *leaf=(next&0x7fUL)<<8|t[chase+bit+1+(!bit || t[chase]&0x80)];
+	  return i+1;
+	}
+	chase=next;
+      }
+    }else{
+      const ogg_uint16_t *t=(const ogg_uint16_t *)book->dec_table;
+      for(;i<read;i++,bits>>=1){
+	int bit=bits&1;
+	ogg_uint32_t next=t[chase+bit];
+	if(next&0x8000UL){
+	  *leaf=(next&0x7fffUL)<<16|t[chase+bit+1+(!bit || t[chase]&0x8000)];
+	  return i+1;
+	}
+	chase=next;
+      }
+    }
+  }
+  *leaf=chase;
   return 0;
 }
 
-/* On-stack scratch size (in ogg_int32_t values) for one decoded vector in
-   the vorbis_book_decodev* functions below. book->dim is a 16-bit field
-   bounded only by _ilog(dim)+_ilog(entries)<=24 at unpack, so a crafted
-   codebook can claim dim up to 65535 -- alloca'ing that (256KB) would smash
-   the small task stacks used on embedded targets. Real encoders emit small
-   dims (libvorbis residue/floor book templates: dim<=8), so a fixed buffer
-   covers every legitimate stream; larger dims take a heap fallback. */
-#define DECODE_VEC_STACK 32
+/* Decode up to `vectors` whole vectors and add their values to the output in
+   order. planes is 1 (a0), 2 (alternating a0 and a1; even dim only) or 0
+   (round robin over a[0..ch-1] from index i0). pair is set when each vector
+   is just two values. Returns the number of values added, always whole
+   vectors: it stops early near the end of the packet or at a codeword
+   without a leaf, and b is then at the first undecoded codeword. */
+static inline __attribute__((always_inline))
+long _add_packed(const codebook *book,ogg_int32_t *a0,ogg_int32_t *a1,
+		 ogg_int32_t **a,long i0,int ch,oggpack_buffer *b,long vectors,
+		 const int planes,const int pair){
+  const ogg_uint32_t add=book->packed_add;
+  const ogg_uint32_t del=book->packed_del;
+  const ogg_uint32_t mask=(1UL<<book->q_bits)-1;
+  const ogg_uint32_t *first=book->packed_first;
+  const int bits=book->q_bits;
+  const int dim=(int)book->dim;
+  long left=vectors;
+  int c=0;
+  packed_reader r;
+  const unsigned char *base;
+  long pos,end;
+
+  _packed_open(&r,b);
+  base=r.base;pos=r.pos;end=r.end;
+  if(!left || pos>=end)return 0;
+
+#define ADD_VALUE(x,q) (x)=(ogg_int32_t)((ogg_uint32_t)(x)+add+(q)*del)
+  do{
+    ogg_uint32_t next=_packed_look(base,pos);
+    ogg_uint32_t e=first[next&(PACKED_FIRST_SIZE-1)];
+    if(e&PACKED_LEAF){
+      /* the masks below drop the flag and length */
+      pos+=(e>>PACKED_VALUE_BITS)&7;
+    }else{
+      ogg_uint32_t leaf;
+      int len=_packed_walk(book,next,PACKED_FIRST_BITS,book->dec_maxlength,e,&leaf);
+      if(!len)break;
+      e=leaf;
+      pos+=len;
+    }
+
+    if(pair && planes==2){
+      ADD_VALUE(*a0,e&mask);a0++;
+      ADD_VALUE(*a1,(e>>bits)&mask);a1++;
+    }else if(pair && planes==1){
+      ADD_VALUE(a0[0],e&mask);
+      ADD_VALUE(a0[1],(e>>bits)&mask);
+      a0+=2;
+    }else{
+      int k=planes==2?dim>>1:dim;
+      do{
+	if(planes){
+	  ADD_VALUE(*a0,e&mask);a0++;e>>=bits;
+	  if(planes==2){ADD_VALUE(*a1,e&mask);a1++;e>>=bits;}
+	}else{
+	  ADD_VALUE(a[c][i0],e&mask);e>>=bits;
+	  if(++c==ch){c=0;i0++;}
+	}
+      }while(--k);
+    }
+    left--;
+  }while(left && pos<end);
+#undef ADD_VALUE
+
+  _packed_close(&r,b,pos);
+  return (vectors-left)*dim;
+}
+
+/* Out of line, so that each loop gets registers of its own */
+static __attribute__((noinline))
+long _add_packed_1(const codebook *book,ogg_int32_t *a,oggpack_buffer *b,long vectors){
+  return _add_packed(book,a,NULL,NULL,0,0,b,vectors,1,0);
+}
+static __attribute__((noinline))
+long _add_packed_1_pair(const codebook *book,ogg_int32_t *a,oggpack_buffer *b,long vectors){
+  return _add_packed(book,a,NULL,NULL,0,0,b,vectors,1,1);
+}
+static __attribute__((noinline))
+long _add_packed_2(const codebook *book,ogg_int32_t *a0,ogg_int32_t *a1,oggpack_buffer *b,long vectors){
+  return _add_packed(book,a0,a1,NULL,0,0,b,vectors,2,0);
+}
+static __attribute__((noinline))
+long _add_packed_2_pair(const codebook *book,ogg_int32_t *a0,ogg_int32_t *a1,oggpack_buffer *b,long vectors){
+  return _add_packed(book,a0,a1,NULL,0,0,b,vectors,2,1);
+}
+static __attribute__((noinline))
+long _add_packed_n(const codebook *book,ogg_int32_t **a,long offset,int ch,oggpack_buffer *b,long vectors){
+  return _add_packed(book,NULL,NULL,a,offset,ch,b,vectors,0,0);
+}
 
 /* returns 0 on OK or -1 on eof *************************************/
 /* decode vector / dim granularity guarding is done in the upper layer */
@@ -977,24 +1247,23 @@ long vorbis_book_decodevs_add(codebook *book,ogg_int32_t *a,
   long ret=0;
   if(book->used_entries>0){
     int step=n/book->dim;
-    ogg_int32_t vstack[DECODE_VEC_STACK];
-    ogg_int32_t *v=vstack,*vheap=NULL;
+    ogg_int32_t v[DECODE_VEC_PIECE];
     decode_map_ctx ctx;
     if(decode_map_ctx_init(&ctx, book, point))return -1;
     int i,j,o;
 
-    if(book->dim>DECODE_VEC_STACK){
-      v=vheap=(ogg_int32_t *)_ogg_malloc(sizeof(*v)*book->dim);
-      if(!vheap)return -1;
-    }
-
     for (j=0;j<step;j++){
-      if(decode_map_apply(&ctx,book,b,v)){ret=-1;break;}
-      for(i=0,o=j;i<book->dim;i++,o+=step)
-	a[o]+=v[i];
+      ogg_uint32_t entry;
+      ogg_int32_t last=0;
+      int k;
+      if(decode_map_entry(&ctx,book,b,&entry)){ret=-1;break;}
+      for(k=0;k<ctx.dim;k+=DECODE_VEC_PIECE){
+	int c=ctx.dim-k<DECODE_VEC_PIECE?ctx.dim-k:DECODE_VEC_PIECE;
+	decode_map_apply(&ctx,entry,k,c,v,&last);
+	for(i=0,o=j+k*step;i<c;i++,o+=step)
+	  a[o]+=v[i];
+      }
     }
-
-    if(vheap)_ogg_free(vheap);
   }
   return ret;
 }
@@ -1003,25 +1272,32 @@ long vorbis_book_decodevs_add(codebook *book,ogg_int32_t *a,
 long vorbis_book_decodev_add(codebook *book,ogg_int32_t *a,
 			     oggpack_buffer *b,int n,int point){
   long ret=0;
+  int done=0; /* values already added by the packed path */
+
+  if(book->packed_first && point==RESIDUE_POINT){
+    done=(int)(book->dim==2?_add_packed_1_pair(book,a,b,n>>1)
+			   :_add_packed_1(book,a,b,n/book->dim));
+    if(done==n)return 0;
+  }
+
   if(book->used_entries>0){
-    ogg_int32_t vstack[DECODE_VEC_STACK];
-    ogg_int32_t *v=vstack,*vheap=NULL;
+    ogg_int32_t v[DECODE_VEC_PIECE];
     decode_map_ctx ctx;
     if(decode_map_ctx_init(&ctx, book, point))return -1;
     int i,j;
 
-    if(book->dim>DECODE_VEC_STACK){
-      v=vheap=(ogg_int32_t *)_ogg_malloc(sizeof(*v)*book->dim);
-      if(!vheap)return -1;
+    for(i=done;i<n;){
+      ogg_uint32_t entry;
+      ogg_int32_t last=0;
+      int k;
+      if(decode_map_entry(&ctx,book,b,&entry)){ret=-1;break;}
+      for(k=0;k<ctx.dim && i<n;k+=DECODE_VEC_PIECE){
+	int c=ctx.dim-k<DECODE_VEC_PIECE?ctx.dim-k:DECODE_VEC_PIECE;
+	decode_map_apply(&ctx,entry,k,c,v,&last);
+	for(j=0;i<n && j<c;j++)
+	  a[i++]+=v[j];
+      }
     }
-
-    for(i=0;i<n;){
-      if(decode_map_apply(&ctx,book,b,v)){ret=-1;break;}
-      for (j=0;i<n && j<book->dim;j++)
-	a[i++]+=v[j];
-    }
-
-    if(vheap)_ogg_free(vheap);
   }
   return ret;
 }
@@ -1033,24 +1309,23 @@ long vorbis_book_decodev_set(codebook *book,ogg_int32_t *a,
 			     oggpack_buffer *b,int n,int point){
   long ret=0;
   if(book->used_entries>0){
-    ogg_int32_t vstack[DECODE_VEC_STACK];
-    ogg_int32_t *v=vstack,*vheap=NULL;
+    ogg_int32_t v[DECODE_VEC_PIECE];
     decode_map_ctx ctx;
     if(decode_map_ctx_init(&ctx, book, point))return -1;
     int i,j;
 
-    if(book->dim>DECODE_VEC_STACK){
-      v=vheap=(ogg_int32_t *)_ogg_malloc(sizeof(*v)*book->dim);
-      if(!vheap)return -1;
-    }
-
     for(i=0;i<n;){
-      if(decode_map_apply(&ctx,book,b,v)){ret=-1;break;}
-      for (j=0;i<n && j<book->dim;j++)
-	a[i++]=v[j];
+      ogg_uint32_t entry;
+      ogg_int32_t last=0;
+      int k;
+      if(decode_map_entry(&ctx,book,b,&entry)){ret=-1;break;}
+      for(k=0;k<ctx.dim && i<n;k+=DECODE_VEC_PIECE){
+	int c=ctx.dim-k<DECODE_VEC_PIECE?ctx.dim-k:DECODE_VEC_PIECE;
+	decode_map_apply(&ctx,entry,k,c,v,&last);
+	for(j=0;i<n && j<c;j++)
+	  a[i++]=v[j];
+      }
     }
-
-    if(vheap)_ogg_free(vheap);
   }else{
     int i;
 
@@ -1067,33 +1342,44 @@ long vorbis_book_decodevv_add(codebook *book,ogg_int32_t **a,
 			      long offset,int ch,
 			      oggpack_buffer *b,int n,int point){
   long ret=0;
+  long done=0; /* values already added by the packed path */
+
+  if(book->packed_first && point==RESIDUE_POINT){
+    if(ch==2 && book->dim==2)
+      done=_add_packed_2_pair(book,a[0]+offset,a[1]+offset,b,n);
+    else if(ch==2 && !(book->dim&1))
+      done=_add_packed_2(book,a[0]+offset,a[1]+offset,b,n/(book->dim>>1));
+    else
+      done=_add_packed_n(book,a,offset,ch,b,(long)n*ch/book->dim);
+    if(done==(long)n*ch)return 0;
+  }
+
   if(book->used_entries>0){
 
-    ogg_int32_t vstack[DECODE_VEC_STACK];
-    ogg_int32_t *v=vstack,*vheap=NULL;
+    ogg_int32_t v[DECODE_VEC_PIECE];
     decode_map_ctx ctx;
     if(decode_map_ctx_init(&ctx, book, point))return -1;
     long i,j;
-    int chptr=0;
+    int chptr=(int)(done%ch);
     long m=offset+n;
 
-    if(book->dim>DECODE_VEC_STACK){
-      v=vheap=(ogg_int32_t *)_ogg_malloc(sizeof(*v)*book->dim);
-      if(!vheap)return -1;
-    }
-
-    for(i=offset;i<m;){
-      if(decode_map_apply(&ctx,book,b,v)){ret=-1;break;}
-      for (j=0;i<m && j<book->dim;j++){
-	a[chptr++][i]+=v[j];
-	if(chptr==ch){
-	  chptr=0;
-	  i++;
+    for(i=offset+done/ch;i<m;){
+      ogg_uint32_t entry;
+      ogg_int32_t last=0;
+      int k;
+      if(decode_map_entry(&ctx,book,b,&entry)){ret=-1;break;}
+      for(k=0;k<ctx.dim && i<m;k+=DECODE_VEC_PIECE){
+	int c=ctx.dim-k<DECODE_VEC_PIECE?ctx.dim-k:DECODE_VEC_PIECE;
+	decode_map_apply(&ctx,entry,k,c,v,&last);
+	for(j=0;i<m && j<c;j++){
+	  a[chptr++][i]+=v[j];
+	  if(chptr==ch){
+	    chptr=0;
+	    i++;
+	  }
 	}
       }
     }
-
-    if(vheap)_ogg_free(vheap);
   }
 
   return ret;

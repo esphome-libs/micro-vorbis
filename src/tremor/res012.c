@@ -204,12 +204,14 @@ static int _01inverse(vorbis_block *vb,vorbis_look_residue *vl,
   if(n>0){
     int partvals=n/samples_per_partition;
     int partwords=(partvals+partitions_per_word-1)/partitions_per_word;
+    int used=0; /* stages used by any partition of this packet */
     ARENA_STACK(unsigned char *, partword, ch, vb);
 
     for(j=0;j<ch;j++)
       partword[j]=(unsigned char *)_vorbis_block_alloc(vb,(long)partwords*partitions_per_word*sizeof(*partword[j]));
 
     for(s=0;s<info->stages;s++){
+      if(s && !((used>>s)&1))continue; /* no partition has this stage */
 
       /* each loop decodes on partition codeword containing
 	 partitions_pre_word partitions */
@@ -232,6 +234,7 @@ static int _01inverse(vorbis_block *vb,vorbis_look_residue *vl,
 	    for(k=0;k<partitions_per_word;k++){
 	      long q=temp/div;
 	      partword[j][base+k]=(unsigned char)q;
+	      used|=info->stagemasks[q];
 	      temp-=(int)(q*div);
 	      div/=info->partitions;
 	    }
@@ -246,7 +249,7 @@ static int _01inverse(vorbis_block *vb,vorbis_look_residue *vl,
 	    if(info->stagemasks[idx]&(1<<s)){
 	      codebook *stagebook=ci->book_param+info->stagebooks[(idx<<3)+s];
 	      if(decodepart(stagebook,in[j]+offset,&vb->opb,
-			    samples_per_partition,-8)==-1)goto eopbreak;
+			    samples_per_partition,RESIDUE_POINT)==-1)goto eopbreak;
 	    }
 	  }
       }
@@ -299,6 +302,7 @@ int res2_inverse(vorbis_block *vb,vorbis_look_residue *vl,
 
     int partvals=n/samples_per_partition;
     int partwords=(partvals+partitions_per_word-1)/partitions_per_word;
+    int used=0; /* stages used by any partition of this packet */
     unsigned char *partword=(unsigned char *)
       _vorbis_block_alloc(vb,(long)partwords*partitions_per_word*sizeof(*partword));
     int beginoff=info->begin/ch;
@@ -309,6 +313,8 @@ int res2_inverse(vorbis_block *vb,vorbis_look_residue *vl,
     samples_per_partition/=ch;
 
     for(s=0;s<info->stages;s++){
+      if(s && !((used>>s)&1))continue; /* no partition has this stage */
+
       for(i=0,l=0;i<partvals;l++){
 	long base=l*(long)partitions_per_word;
 
@@ -325,6 +331,7 @@ int res2_inverse(vorbis_block *vb,vorbis_look_residue *vl,
 	  for(k=0;k<partitions_per_word;k++){
 	    long q=temp/div;
 	    partword[base+k]=(unsigned char)q;
+	    used|=info->stagemasks[q];
 	    temp-=(int)(q*div);
 	    div/=info->partitions;
 	  }
@@ -339,7 +346,7 @@ int res2_inverse(vorbis_block *vb,vorbis_look_residue *vl,
 	    if(vorbis_book_decodevv_add(stagebook,in,
 					i*samples_per_partition+beginoff,ch,
 					&vb->opb,
-					samples_per_partition,-8)==-1)
+					samples_per_partition,RESIDUE_POINT)==-1)
 	      goto eopbreak;
 	  }
 	}
