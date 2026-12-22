@@ -264,8 +264,10 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 - **`mdct_bitreverse` uses a 6-bit table**: lowmem reverses all 12 index bits
   for every pair with three lookups. The fork's loop reverses only the low
   six; the rest are fixed for a run of 64 pairs. Same permutation.
-- **Counted loops in `mdct_butterfly_generic`**: both halves count
-  `1024/step` iterations instead of comparing `T` against the table end.
+- **Counted loops in `mdct_butterfly_generic` and `presymmetry`**: the
+  butterfly halves count `1024/step` iterations instead of comparing `T`
+  against the table end, and the presymmetry passes count `n/16` instead of
+  comparing `aX`.
   GCC then emits Xtensa zero-overhead loops, and the freed register keeps
   the unbiased cross products from spilling in `presymmetry`. Output is
   bit-identical.

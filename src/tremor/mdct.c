@@ -99,26 +99,32 @@ STIN void presymmetry(DATA_TYPE *in,int n2,int step){
   DATA_TYPE *bX;
   const LOOKUP_T *T;
   int n4=n2>>1;
+  int k;
 
   aX            = in+n2-3;
   T             = sincos_lookup0;
 
+  /* Each pass covers n4 values, four at a time. Counted for the same reason as
+     in mdct_butterfly_generic. */
+  k=n4>>2;
   do{
     REG_TYPE  r0= aX[0];
     REG_TYPE  r2= aX[2];
     XPROD31_U( r0, r2, T[0], T[1], &aX[0], &aX[2] ); T+=step;
     aX-=4;
-  }while(aX>=in+n4);
+  }while(--k);
+  k=n4>>2;
   do{
     REG_TYPE  r0= aX[0];
     REG_TYPE  r2= aX[2];
     XPROD31_U( r0, r2, T[1], T[0], &aX[0], &aX[2] ); T-=step;
     aX-=4;
-  }while(aX>=in);
+  }while(--k);
 
   aX            = in+n2-4;
   bX            = in;
   T             = sincos_lookup0;
+  k=n4>>2;
   do{
     REG_TYPE  ri0= aX[0];
     REG_TYPE  ri2= aX[2];
@@ -130,7 +136,7 @@ STIN void presymmetry(DATA_TYPE *in,int n2,int step){
 
     aX-=4;
     bX+=4;
-  }while(aX>=in+n4);
+  }while(--k);
 
 }
 
