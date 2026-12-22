@@ -42,6 +42,14 @@ extern void *_vorbis_info_calloc(vorbis_info *vi,long count,long size);
 extern void *_vorbis_book_alloc(vorbis_info *vi,long bytes);
 extern void *_vorbis_book_calloc(vorbis_info *vi,long count,long size);
 
+/* microVorbis: the same for the optional residue tables, from their own heap.
+   They are kept between streams like the rest, but must not cost a stream its
+   setup. So everything setup requires, these heaps' blocks included, is
+   allocated with setup_malloc: when memory runs out, it frees the last stream's
+   idle tables and tries again. book selects the codebook placement policy. */
+extern void *_vorbis_table_alloc(vorbis_info *vi,long bytes);
+extern void *_vorbis_setup_malloc(vorbis_info *vi,long bytes,int book);
+
 typedef void vorbis_look_mapping;
 typedef void vorbis_look_floor;
 typedef void vorbis_look_residue;

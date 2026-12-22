@@ -193,7 +193,7 @@ int vorbis_block_init(vorbis_dsp_state *v, vorbis_block *vb){
     arena=NULL;
   }
   if(!arena){
-    arena=_ogg_malloc(arena_size);
+    arena=_vorbis_setup_malloc(v->vi,arena_size,0);
     if(!arena) return -1;
     capacity=arena_size;
   }
@@ -358,7 +358,7 @@ static int _vds_init(vorbis_dsp_state *v,vorbis_info *vi,const unsigned char *ke
     v->setup_arena_capacity=0;
   }
   if(!v->setup_arena_data){
-    v->setup_arena_data=_ogg_malloc(arena_need);
+    v->setup_arena_data=_vorbis_setup_malloc(vi,arena_need,0);
     if(!v->setup_arena_data)
       return -1;
     v->setup_arena_capacity=arena_need;

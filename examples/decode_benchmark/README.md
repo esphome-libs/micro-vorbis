@@ -72,7 +72,7 @@ I (747) DECODE_BENCH: Task 0 starting VORBIS decode...
 I (2647) DECODE_BENCH: Task 0 finished (1894 ms)
 I (2647) DECODE_BENCH: Task 0: Frame (us): min=201 max=1537 avg=1324.5 sd=95.5 (n=1415)
 I (2647) DECODE_BENCH: Task 0: Total: 1894 ms (setup: 13 ms, decode: 1880 ms), 30.0s audio, RTF: 0.063 (15.8x), decode RTF: 0.063 (16.0x), core 0
-I (2667) DECODE_BENCH: Task 0: Decoder footprint: 42348 bytes (internal: 25108, PSRAM: 17240) (arena + PCM buffer)
+I (2667) DECODE_BENCH: Task 0: Decoder footprint: 42380 bytes (internal: 25140, PSRAM: 17240) (arena + PCM buffer)
 
 I (2677) DECODE_BENCH: --- VORBIS (Vorbis) - 2 concurrent tasks ---
 I (2677) DECODE_BENCH: Task 0 starting VORBIS decode...
@@ -194,7 +194,7 @@ Keep clips ~30 seconds to fit in flash.
 | ---- | ---- | ----- |
 | Flash | ~747KB | ~294KB code + 453KB music |
 | Task stack | 32KB each | Per FreeRTOS task |
-| Decoder footprint | 42,348 bytes per stream (25,108 internal + 17,240 PSRAM) | Measured for this clip (48kHz stereo, ~128kbit/s). Covers Tremor decoder state, codebook tables, Ogg demuxer buffers, and the output PCM buffer. The benchmark logs this per single-task run as "Decoder footprint" |
+| Decoder footprint | 42,380 bytes per stream (25,140 internal + 17,240 PSRAM) | Measured for this clip (48kHz stereo, ~128kbit/s). Covers Tremor decoder state, codebook tables, Ogg demuxer buffers, and the output PCM buffer. The benchmark logs this per single-task run as "Decoder footprint" |
 | Static RAM | ~15.5KB | Global variables |
 
 These bytes are specific to this clip. A different file can need more or less: the figure scales with sample rate, channel count, and the codebooks the encoder used.

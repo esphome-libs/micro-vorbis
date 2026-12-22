@@ -204,7 +204,7 @@ commits `28965ede` and `a629068d`):
   variants for one plane, two planes, and any channel count. Codewords within
   the last words of the packet, and any without a leaf, go through
   `decode_map_apply` as before, so end-of-packet behavior is unchanged.
-  A 64-entry first-level table per such book (256 bytes, from the book heap)
+  A 64-entry first-level table per such book (256 bytes, from the table heap)
   resolves codewords of up to 6 bits in one load; longer ones continue the
   tree walk from the node it gives. Books with more than 28 bits of values per
   vector get no table and use the general path. `vorbis_info_build_tables`
@@ -218,8 +218,8 @@ commits `28965ede` and `a629068d`):
 - **Unused residue stages are skipped** (`res012.c`): the first stage records
   which stages the packet's partitions use, and later stages none of them use
   are not scanned.
-- **Codebook-specific memory placement**: `book_param`, `dec_table`, `q_val`,
-  and `packed_first` come from the `vorbis_info` book heap (see Setup heaps below),
+- **Codebook-specific memory placement**: `book_param`, `dec_table`, and
+  `q_val` come from the `vorbis_info` book heap (see Setup heaps below),
   whose blocks are allocated through `_ogg_codebook_malloc`, which on ESP-IDF
   carries a separate Kconfig placement policy defaulting to prefer-internal
   RAM (decode tables are accessed with random-access patterns on the hot
@@ -388,12 +388,16 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
     zeroed or cleared `vorbis_dsp_state`.
 - **Setup heaps in `vorbis_info`** (`ivorbiscodec.h`, `info.c`,
   `codec_internal.h`, `codebook.c`, `floor0.c`, `floor1.c`, `res012.c`,
-  `mapping0.c`): everything the headers parse into comes from two bump heaps
+  `mapping0.c`): everything the headers parse into comes from bump heaps
   instead of individual allocations. `info_heap` serves `codec_setup` and
   the mode, mapping, floor, and residue structs and arrays
   (`_vorbis_info_alloc`/`_calloc`, general placement); `book_heap` serves
-  `book_param`, `dec_table`, `q_val`, and `packed_first` (`_vorbis_book_alloc`/`_calloc`,
-  codebook placement). The setup size is not known before the header is
+  `book_param`, `dec_table`, and `q_val` (`_vorbis_book_alloc`/`_calloc`,
+  codebook placement). A third, `table_heap`, serves the optional residue
+  tables (`_vorbis_table_alloc`, codebook placement). It is kept and merged like
+  the others, but the arenas, the codebook scratch, and the other two heaps
+  allocate through `_vorbis_setup_malloc`, which on failure frees the tables
+  the last stream left there and tries again. The setup size is not known before the header is
   parsed, so an allocation bumps the heap's chunk when it fits and otherwise
   gets its own block of exactly its size. Nothing is freed on its own:
   `vorbis_info_clear` frees the chunk and blocks, and

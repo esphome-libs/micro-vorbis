@@ -439,11 +439,11 @@ static int _book_scratch_reserve(vorbis_info *vi,long keep,long need){
   }
   if(vi->book_scratch_hint>need){
     size=vi->book_scratch_hint;
-    p=(char *)_ogg_malloc(size);
+    p=(char *)_vorbis_setup_malloc(vi,size,0);
   }
   if(!p){
     size=need;
-    p=(char *)_ogg_malloc(size);
+    p=(char *)_vorbis_setup_malloc(vi,size,0);
     if(!p)return -1;
   }
   if(keep>0)memcpy(p,vi->book_scratch,keep);
@@ -473,8 +473,8 @@ static int _book_scratch_layout(vorbis_info *vi,codebook *s,long qv_bytes,
   return 0;
 }
 
-/* microVorbis: dec_table, q_val and packed_first live in the vorbis_info's book
-   heap and are released with it, so clearing a book only resets the struct */
+/* microVorbis: dec_table and q_val live in the vorbis_info's book heap and
+   packed_first in its table heap, and are released with them, so clearing a book only resets the struct */
 void vorbis_book_clear(codebook *b){
   memset(b,0,sizeof(*b));
 }
@@ -1025,7 +1025,7 @@ void vorbis_book_init_packed(codebook *s,vorbis_info *vi){
     s->packed_del=(ogg_uint32_t)s->q_del<<-ctx.shiftM;
   s->packed_add=(ogg_uint32_t)ctx.add;
 
-  first=(ogg_uint32_t *)_vorbis_book_alloc(vi,PACKED_FIRST_SIZE*(long)sizeof(*first));
+  first=(ogg_uint32_t *)_vorbis_table_alloc(vi,PACKED_FIRST_SIZE*(long)sizeof(*first));
   if(!first)return;
   for(i=0;i<PACKED_FIRST_SIZE;i++){
     ogg_uint32_t e;

@@ -116,9 +116,13 @@ typedef struct vorbis_info{
      (general placement policy), book_heap holds the codebook array and its
      decode tables (codebook placement policy, internal RAM by default). Both
      survive vorbis_info_clear_retain, so a later stream that fits them
-     allocates nothing. */
+     allocates nothing. So does table_heap, which holds the optional residue
+     tables (vorbis_info_build_tables) under the codebook placement policy,
+     except that _vorbis_setup_malloc may take back what the last stream left
+     in it. */
   vorbis_info_heap info_heap;
   vorbis_info_heap book_heap;
+  vorbis_info_heap table_heap;
 } vorbis_info;
 
 /* vorbis_dsp_state buffers the current vorbis audio
@@ -260,7 +264,7 @@ extern void     vorbis_info_clear_retain(vorbis_info *vi);
    buffer it finds, so the arena can never be in use twice. A NULL buffer or
    zero size lends nothing. */
 extern void     vorbis_info_lend_scratch(vorbis_info *vi,void *buf,long size);
-/* microVorbis: build the optional residue lookup tables, in the codebook heap.
+/* microVorbis: build the optional residue lookup tables, in table_heap.
    Call it once the setup header is parsed and the DSP state and block are
    initialized: the tables only save time, so they must not take memory that
    those need. A table that can't be allocated is left out. */

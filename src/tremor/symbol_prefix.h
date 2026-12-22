@@ -18,6 +18,8 @@
 #define _vorbis_book_calloc mvorbis__vorbis_book_calloc
 #define _vorbis_info_alloc mvorbis__vorbis_info_alloc
 #define _vorbis_info_calloc mvorbis__vorbis_info_calloc
+#define _vorbis_setup_malloc mvorbis__vorbis_setup_malloc
+#define _vorbis_table_alloc mvorbis__vorbis_table_alloc
 #define _vorbis_window mvorbis__vorbis_window
 #define floor0_exportbundle mvorbis_floor0_exportbundle
 #define floor1_exportbundle mvorbis_floor1_exportbundle

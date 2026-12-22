@@ -116,6 +116,7 @@ set(DECODER_TESTS
     reset_after_failure_releases
     allocation_failure_sweep
     residue_tables_optional
+    kept_tables_give_way
     downmix_mono_from_stereo
     upmix_stereo_from_mono
     downmix_stereo_from_multichannel

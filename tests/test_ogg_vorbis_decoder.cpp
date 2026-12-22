@@ -515,10 +515,11 @@ static TremorAllocs count_tremor_allocs(OggVorbisDecoder& dec, const char* file,
 
 static bool test_reset_arena_allocations() {
     // reset() keeps every reusable Tremor allocation: the block and DSP arenas, the
-    // setup and codebook heaps, and the codebook scratch size. Each grows only when a
-    // stream needs more, so once a decoder has seen a set of streams, decoding any of
-    // them again allocates nothing that outlives the decode. Its codebooks are unpacked
-    // in the kept DSP arena when that is big enough, so then nothing is allocated at all.
+    // setup, codebook and residue table heaps, and the codebook scratch size. Each grows
+    // only when a stream needs more, so once a decoder has seen a set of streams,
+    // decoding any of them again allocates nothing that outlives the decode. Its
+    // codebooks are unpacked in the kept DSP arena when that is big enough, so then
+    // nothing is allocated at all.
     const char* const files[] = {"mono_44100.ogg", "stereo_44100.ogg", "surround51_48000.ogg",
                                  "surround71_48000.ogg", "stereo_8000.ogg"};
     const size_t n = sizeof(files) / sizeof(files[0]);
@@ -555,9 +556,9 @@ static bool test_reset_arena_allocations() {
             CHECK_EQ(warm.transient, 0);
         }
         // After reset() only the kept allocations remain: the block and DSP arenas and
-        // one chunk each for the setup and codebook heaps
+        // one chunk each for the setup, codebook and residue table heaps
         dec.reset();
-        CHECK_EQ(g_tremor_live, live_before + 4);
+        CHECK_EQ(g_tremor_live, live_before + 5);
     }
     // Destroying the decoder frees everything Tremor allocated, the kept buffers included
     CHECK_EQ(g_tremor_live, live_before);
@@ -765,6 +766,64 @@ static bool test_residue_tables_optional() {
         // At least one residue value book has a table
         CHECK(left_out > 0);
     }
+    return true;
+}
+
+static bool test_kept_tables_give_way() {
+    // reset() keeps the residue tables for the next stream, but they are optional: when
+    // memory runs out while the next stream is set up, Tremor frees them and tries
+    // again. So with tables kept, any one failed setup allocation is absorbed.
+    const char* const first = "stereo_8000.ogg";
+    const char* const second = "stereo_44100.ogg";  // needs more of every kept buffer
+    const DecodeOutput ref = reference_decode(second);
+    CHECK(!ref.errored);
+
+    // Two decodes leave the tables merged into one kept chunk
+    const auto warm = [&](OggVorbisDecoder& dec) {
+        for (int i = 0; i < 2; i++) {
+            if (decode_file(dec, first).errored) {
+                return false;
+            }
+            dec.reset();
+        }
+        return true;
+    };
+    size_t total = 0;
+    {
+        OggVorbisDecoder dec;
+        CHECK(warm(dec));
+        bool ok = false;
+        const TremorAllocs counts = count_tremor_allocs(dec, second, ok);
+        CHECK(ok);
+        total = counts.persistent + counts.transient;
+    }
+    CHECK(total > 0);
+
+    const long live_before = g_tremor_live;
+    for (size_t k = 1; k <= total; k++) {
+        OggVorbisDecoder dec;
+        CHECK(warm(dec));
+        g_tremor_fail_in = static_cast<long>(k);
+        g_tremor_fail_one_only = true;
+        const DecodeOutput out = decode_file(dec, second);
+        g_tremor_fail_in = 0;
+        g_tremor_fail_one_only = false;
+        g_tremor_failing = false;
+        CHECK(!out.errored);
+        CHECK(outputs_equal(ref, out));
+        // The decoder is as good as before, and still settles at no allocations
+        for (int i = 0; i < 2; i++) {
+            dec.reset();
+            CHECK(outputs_equal(ref, decode_file(dec, second)));
+        }
+        dec.reset();
+        bool ok = false;
+        const TremorAllocs counts = count_tremor_allocs(dec, second, ok);
+        CHECK(ok);
+        CHECK_EQ(counts.persistent, 0);
+        CHECK_EQ(counts.transient, 0);
+    }
+    CHECK_EQ(g_tremor_live, live_before);
     return true;
 }
 
@@ -1876,6 +1935,7 @@ static const TestCase TESTS[] = {
     {"reset_after_failure_releases", test_reset_after_failure_releases},
     {"allocation_failure_sweep", test_allocation_failure_sweep},
     {"residue_tables_optional", test_residue_tables_optional},
+    {"kept_tables_give_way", test_kept_tables_give_way},
     {"downmix_mono_from_stereo", test_downmix_mono_from_stereo},
     {"upmix_stereo_from_mono", test_upmix_stereo_from_mono},
     {"downmix_stereo_from_multichannel", test_downmix_stereo_from_multichannel},

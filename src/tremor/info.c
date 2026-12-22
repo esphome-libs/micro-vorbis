@@ -81,11 +81,26 @@ typedef struct vorbis_heap_extra{
    tables) and keeps `want`, the merged chunk's size, a valid block size. */
 #define HEAP_MAX_BYTES (0x7fffffffL-HEAP_EXTRA_HDR-HEAP_ALIGN)
 
-static void *_heap_block(long bytes,int book){
-  return book?_ogg_codebook_malloc(bytes):_ogg_malloc(bytes);
+static void _heap_free(vorbis_info_heap *h);
+
+void *_vorbis_setup_malloc(vorbis_info *vi,long bytes,int book){
+  void *p=book?_ogg_codebook_malloc(bytes):_ogg_malloc(bytes);
+  /* `used` is 0 until this stream builds its tables, so what the heap still
+     holds then is the last stream's and idle */
+  if(!p && vi->table_heap.chunk && !vi->table_heap.used){
+    _heap_free(&vi->table_heap);
+    p=book?_ogg_codebook_malloc(bytes):_ogg_malloc(bytes);
+  }
+  return p;
 }
 
-static void *_heap_alloc(vorbis_info_heap *h,long bytes,int book){
+static void *_heap_block(vorbis_info *vi,vorbis_info_heap *h,long bytes){
+  if(h==&vi->table_heap)return _ogg_codebook_malloc(bytes);
+  return _vorbis_setup_malloc(vi,bytes,h==&vi->book_heap);
+}
+
+/* h is one of vi's heaps */
+static void *_heap_alloc(vorbis_info *vi,vorbis_info_heap *h,long bytes){
   vorbis_heap_extra *e;
 
   if(bytes<0 || bytes>HEAP_MAX_BYTES)return NULL;
@@ -94,7 +109,7 @@ static void *_heap_alloc(vorbis_info_heap *h,long bytes,int book){
 
   if(!h->chunk && h->want>0){
     /* the last stream overflowed: replace its blocks with one chunk */
-    h->chunk=_heap_block(h->want,book);
+    h->chunk=_heap_block(vi,h,h->want);
     h->chunk_size=h->chunk?h->want:0;
     h->chunk_used=0;
     h->want=0;
@@ -107,7 +122,7 @@ static void *_heap_alloc(vorbis_info_heap *h,long bytes,int book){
     return p;
   }
 
-  e=(vorbis_heap_extra *)_heap_block(HEAP_EXTRA_HDR+bytes,book);
+  e=(vorbis_heap_extra *)_heap_block(vi,h,HEAP_EXTRA_HDR+bytes);
   if(!e)return NULL;
   e->next=(vorbis_heap_extra *)h->extra;
   h->extra=e;
@@ -115,11 +130,11 @@ static void *_heap_alloc(vorbis_info_heap *h,long bytes,int book){
   return (char *)e+HEAP_EXTRA_HDR;
 }
 
-static void *_heap_calloc(vorbis_info_heap *h,long count,long size,int book){
+static void *_heap_calloc(vorbis_info *vi,vorbis_info_heap *h,long count,long size){
   void *p;
   if(count<0 || size<0)return NULL;
   if(size && count>HEAP_MAX_BYTES/size)return NULL;
-  p=_heap_alloc(h,count*size,book);
+  p=_heap_alloc(vi,h,count*size);
   if(p)memset(p,0,count*size);
   return p;
 }
@@ -153,29 +168,35 @@ static void _heap_clear_retain(vorbis_info_heap *h){
 }
 
 void *_vorbis_info_alloc(vorbis_info *vi,long bytes){
-  return _heap_alloc(&vi->info_heap,bytes,0);
+  return _heap_alloc(vi,&vi->info_heap,bytes);
 }
 
 void *_vorbis_info_calloc(vorbis_info *vi,long count,long size){
-  return _heap_calloc(&vi->info_heap,count,size,0);
+  return _heap_calloc(vi,&vi->info_heap,count,size);
 }
 
 void *_vorbis_book_alloc(vorbis_info *vi,long bytes){
-  return _heap_alloc(&vi->book_heap,bytes,1);
+  return _heap_alloc(vi,&vi->book_heap,bytes);
+}
+
+void *_vorbis_table_alloc(vorbis_info *vi,long bytes){
+  return _heap_alloc(vi,&vi->table_heap,bytes);
 }
 
 void *_vorbis_book_calloc(vorbis_info *vi,long count,long size){
-  return _heap_calloc(&vi->book_heap,count,size,1);
+  return _heap_calloc(vi,&vi->book_heap,count,size);
 }
 
 /* used by synthesis, which has a full, alloced vi */
 void vorbis_info_init(vorbis_info *vi){
   vorbis_info_heap info_heap=vi->info_heap;
   vorbis_info_heap book_heap=vi->book_heap;
+  vorbis_info_heap table_heap=vi->table_heap;
   long hint=vi->book_scratch_hint;
   memset(vi,0,sizeof(*vi));
   vi->info_heap=info_heap;
   vi->book_heap=book_heap;
+  vi->table_heap=table_heap;
   vi->book_scratch_hint=hint;
   vi->codec_setup=(codec_setup_info *)
     _vorbis_info_calloc(vi,1,sizeof(codec_setup_info));
@@ -188,19 +209,23 @@ void vorbis_info_clear(vorbis_info *vi){
   if(vi->book_scratch && !vi->book_scratch_lent)_ogg_free(vi->book_scratch);
   _heap_free(&vi->info_heap);
   _heap_free(&vi->book_heap);
+  _heap_free(&vi->table_heap);
   memset(vi,0,sizeof(*vi));
 }
 
 void vorbis_info_clear_retain(vorbis_info *vi){
   vorbis_info_heap info_heap=vi->info_heap;
   vorbis_info_heap book_heap=vi->book_heap;
+  vorbis_info_heap table_heap=vi->table_heap;
   long hint=vi->book_scratch_hint;
   if(vi->book_scratch && !vi->book_scratch_lent)_ogg_free(vi->book_scratch);
   _heap_clear_retain(&info_heap);
   _heap_clear_retain(&book_heap);
+  _heap_clear_retain(&table_heap);
   memset(vi,0,sizeof(*vi));
   vi->info_heap=info_heap;
   vi->book_heap=book_heap;
+  vi->table_heap=table_heap;
   vi->book_scratch_hint=hint;
 }
 
