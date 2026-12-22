@@ -260,6 +260,11 @@ extern void     vorbis_info_clear_retain(vorbis_info *vi);
    buffer it finds, so the arena can never be in use twice. A NULL buffer or
    zero size lends nothing. */
 extern void     vorbis_info_lend_scratch(vorbis_info *vi,void *buf,long size);
+/* microVorbis: build the optional residue lookup tables, in the codebook heap.
+   Call it once the setup header is parsed and the DSP state and block are
+   initialized: the tables only save time, so they must not take memory that
+   those need. A table that can't be allocated is left out. */
+extern void     vorbis_info_build_tables(vorbis_info *vi);
 
 /* microVorbis: vorbis_block_init and vorbis_synthesis_init_ex take a zeroed
    struct or one left by the matching clear call. The _retain clears reset the

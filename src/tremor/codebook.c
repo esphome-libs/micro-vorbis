@@ -479,8 +479,6 @@ void vorbis_book_clear(codebook *b){
   memset(b,0,sizeof(*b));
 }
 
-static void _packed_init(vorbis_info *vi,codebook *s);
-
 int vorbis_book_unpack(oggpack_buffer *opb,codebook *s,vorbis_info *vi){
   char         *lengthlist=NULL;
   void         *qv=NULL;
@@ -732,7 +730,6 @@ int vorbis_book_unpack(oggpack_buffer *opb,codebook *s,vorbis_info *vi){
 
   if(oggpack_eop(opb))goto _eofout;
 
-  _packed_init(vi,s);
   return 0;
  _errout:
  _eofout:
@@ -995,11 +992,13 @@ static int _packed_walk(const codebook *book,ogg_uint32_t bits,int i,int read,
 			ogg_uint32_t chase,ogg_uint32_t *leaf);
 
 /* Precompute the scale and the first-level table if the book qualifies. A
-   book left without a table still decodes, through the general loop. */
-static void _packed_init(vorbis_info *vi,codebook *s){
+   book left without a table still decodes, through the general loop, so a
+   failed allocation is not an error. */
+void vorbis_book_init_packed(codebook *s,vorbis_info *vi){
   decode_map_ctx ctx;
   ogg_uint32_t *first;
   int i;
+  if(s->packed_first)return;
   /* a tree with one used entry is not fully populated, so its walk can only
      be trusted for the one codeword */
   if(s->dec_type!=1 || s->q_seq || s->used_entries<2)return;

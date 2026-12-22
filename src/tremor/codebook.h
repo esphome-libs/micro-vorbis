@@ -72,6 +72,10 @@ extern void vorbis_book_clear(codebook *b);
 struct vorbis_info;
 extern int  vorbis_book_unpack(oggpack_buffer *b,codebook *c,struct vorbis_info *vi);
 
+/* microVorbis: gives an unpacked book its residue table, if it can use one.
+   Does nothing when the book already has it. */
+extern void vorbis_book_init_packed(codebook *c,struct vorbis_info *vi);
+
 extern long vorbis_book_decode(codebook *book, oggpack_buffer *b);
 extern long vorbis_book_decodevs_add(codebook *book, ogg_int32_t *a,
 				     oggpack_buffer *b,int n,int point);

@@ -749,6 +749,10 @@ OggVorbisResult OggVorbisDecoder::handle_setup_packet(const uint8_t* packet_data
     }
     this->tremor_->block_initialized = true;
 
+    // Everything decoding requires is allocated. The residue tables only make it faster,
+    // so they come last, and the stream decodes without any that don't fit.
+    vorbis_info_build_tables(&this->tremor_->vi);
+
     this->packet_count_++;
     this->state_ = STATE_DECODING;
     // All three headers parsed and DSP initialized: the PCM format is now available.

@@ -226,6 +226,23 @@ static void _vorbis_book_scratch_release(vorbis_info *vi){
   vi->book_scratch_lent=0;
 }
 
+/* Residue type 0 decodes through vorbis_book_decodevs_add, which has no table
+   path, and floor books have none either, so only the stage books of residue
+   types 1 and 2 get tables. */
+void vorbis_info_build_tables(vorbis_info *vi){
+  codec_setup_info *ci=(codec_setup_info *)vi->codec_setup;
+  int i,j,s;
+
+  for(i=0;i<ci->residues;i++){
+    vorbis_info_residue0 *info=(vorbis_info_residue0 *)ci->residue_param[i];
+    if(ci->residue_type[i]==0)continue;
+    for(j=0;j<info->partitions;j++)
+      for(s=0;s<8;s++)
+	if(info->stagemasks[j]&(1<<s))
+	  vorbis_book_init_packed(ci->book_param+info->stagebooks[(j<<3)+s],vi);
+  }
+}
+
 /* Header packing/unpacking ********************************************/
 
 static int _vorbis_unpack_info(vorbis_info *vi,oggpack_buffer *opb){

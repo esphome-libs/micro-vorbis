@@ -198,7 +198,7 @@ commits `28965ede` and `a629068d`):
   typed pointer arithmetic instead of `void *` arithmetic.
 - **Packed-value residue path** (`codebook.c`, `res012.c`): residue books of
   real streams are `dec_type 1` with a scale that reduces to `add + q*del`.
-  `_packed_init` precomputes that scale at unpack, and `_add_packed` decodes
+  `vorbis_book_init_packed` precomputes that scale, and `_add_packed` decodes
   such books in one loop: the bit position stays in a register, and values
   are added straight to the output instead of through a vector buffer. It has
   variants for one plane, two planes, and any channel count. Codewords within
@@ -207,7 +207,11 @@ commits `28965ede` and `a629068d`):
   A 64-entry first-level table per such book (256 bytes, from the book heap)
   resolves codewords of up to 6 bits in one load; longer ones continue the
   tree walk from the node it gives. Books with more than 28 bits of values per
-  vector get no table and use the general path. Output is bit-identical, with
+  vector get no table and use the general path. `vorbis_info_build_tables`
+  (`info.c`) builds the tables, only for the stage books of residue types 1
+  and 2, after the DSP state and block are initialized: they are optional, so
+  they must not take memory that those need, and one that can't be allocated
+  is left out. Output is bit-identical, with
   one exception where `long` is 32 bits: the general path takes a 32-bit
   codeword ending in a 1 for the end of the packet, and this one decodes it.
   No known encoder writes residue codewords that long.

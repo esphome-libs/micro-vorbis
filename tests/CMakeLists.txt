@@ -111,6 +111,7 @@ set(DECODER_TESTS
     reset_arena_allocations
     reset_after_failure_releases
     allocation_failure_sweep
+    residue_tables_optional
     downmix_mono_from_stereo
     upmix_stereo_from_mono
     downmix_stereo_from_multichannel

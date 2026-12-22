@@ -730,6 +730,41 @@ static bool test_allocation_failure_sweep() {
     return true;
 }
 
+static bool test_residue_tables_optional() {
+    // The residue lookup tables are Tremor's last allocations for a stream, so running
+    // out of memory at any of them must leave a decoder that still decodes bit-exact.
+    const char* const file = "stereo_44100.ogg";
+    const DecodeOutput ref = reference_decode(file);
+    CHECK(!ref.errored);
+    size_t total = 0;
+    {
+        OggVorbisDecoder dec;
+        bool ok = false;
+        const TremorAllocs counts = count_tremor_allocs(dec, file, ok);
+        CHECK(ok);
+        total = counts.persistent + counts.transient;
+    }
+
+    // Fail every allocation from the k-th on, from the last one back to the first that
+    // decoding needs
+    size_t left_out = 0;
+    for (size_t k = total; k > 0; k--) {
+        OggVorbisDecoder dec;
+        g_tremor_fail_in = static_cast<long>(k);
+        const DecodeOutput out = decode_file(dec, file);
+        g_tremor_fail_in = 0;
+        g_tremor_failing = false;
+        if (out.errored) {
+            break;
+        }
+        CHECK(outputs_equal(ref, out));
+        left_out++;
+    }
+    // This stream has several residue value books, each with a table of its own
+    CHECK(left_out > 1);
+    return true;
+}
+
 static bool test_downmix_mono_from_stereo() {
     DecodeOutput ref = reference_decode("stereo_44100.ogg");
     CHECK(!ref.errored);
@@ -1819,6 +1854,7 @@ static const TestCase TESTS[] = {
     {"reset_arena_allocations", test_reset_arena_allocations},
     {"reset_after_failure_releases", test_reset_after_failure_releases},
     {"allocation_failure_sweep", test_allocation_failure_sweep},
+    {"residue_tables_optional", test_residue_tables_optional},
     {"downmix_mono_from_stereo", test_downmix_mono_from_stereo},
     {"upmix_stereo_from_mono", test_upmix_stereo_from_mono},
     {"downmix_stereo_from_multichannel", test_downmix_stereo_from_multichannel},
