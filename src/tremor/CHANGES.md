@@ -559,7 +559,9 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   `ly` clamped to `[0,255]`) where both upstream branches multiply by the raw
   dB index (`out[j] *= ly`). Spec-valid streams never run this loop (post
   `X=n` is always present, so `hx == n`); it fixes the output for degenerate
-  floor configs where `hx < n`.
+  floor configs where `hx < n`. `render_line` has a separate loop for lines
+  with a slope below one, which reloads the gain only when it changes and
+  skips zero bins; the output is the same.
 - **`mdct.h`**: `mdct_backward` has no `out` parameter; `mdct_forward` is not
   declared; `mdct_shift_right` and `mdct_unroll_lap` are.
 - **`ivorbiscodec.h`**: no encoder-only declarations (`vorbis_comment_add`,
