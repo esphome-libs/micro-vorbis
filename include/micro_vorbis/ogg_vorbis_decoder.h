@@ -341,11 +341,10 @@ public:
     /// and none at all when the kept DSP arena, idle until the setup header has been
     /// parsed, is big enough to unpack them in. The setup heaps are merged into single
     /// chunks one stream after they overflow, so a stream decoded repeatedly gets
-    /// there by its third decode. Codebooks with more than 32 dimensions (no known
-    /// encoder produces them) also allocate a short-lived vector on every decode call.
-    /// The next decode() can therefore still return
-    /// OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED, during setup or decoding, if memory
-    /// is unavailable.
+    /// there by its third decode. Decoding audio allocates nothing further, unless a
+    /// packet needs a larger demuxer buffer. decode() can therefore still return
+    /// OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED, during setup or for such a packet, if
+    /// memory is unavailable.
     ///
     /// If the stream failed before audio decoding started, or any call returned
     /// OGG_VORBIS_DECODER_ERROR_ALLOCATION_FAILED, reset() frees all of Tremor's

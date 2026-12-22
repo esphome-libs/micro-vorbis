@@ -731,37 +731,40 @@ static bool test_allocation_failure_sweep() {
 }
 
 static bool test_residue_tables_optional() {
-    // The residue lookup tables are Tremor's last allocations for a stream, so running
-    // out of memory at any of them must leave a decoder that still decodes bit-exact.
-    const char* const file = "stereo_44100.ogg";
-    const DecodeOutput ref = reference_decode(file);
-    CHECK(!ref.errored);
-    size_t total = 0;
-    {
-        OggVorbisDecoder dec;
-        bool ok = false;
-        const TremorAllocs counts = count_tremor_allocs(dec, file, ok);
-        CHECK(ok);
-        total = counts.persistent + counts.transient;
-    }
-
-    // Fail every allocation from the k-th on, from the last one back to the first that
-    // decoding needs
-    size_t left_out = 0;
-    for (size_t k = total; k > 0; k--) {
-        OggVorbisDecoder dec;
-        g_tremor_fail_in = static_cast<long>(k);
-        const DecodeOutput out = decode_file(dec, file);
-        g_tremor_fail_in = 0;
-        g_tremor_failing = false;
-        if (out.errored) {
-            break;
+    // The residue lookup tables are the last thing Tremor allocates for a stream, and
+    // decoding itself allocates nothing, so running out of memory at any table must
+    // leave a decoder that still decodes bit-exact. wide_vector.ogg has a book of more
+    // than 32 values per codeword.
+    for (const char* file : {"stereo_44100.ogg", "wide_vector.ogg"}) {
+        const DecodeOutput ref = reference_decode(file);
+        CHECK(!ref.errored);
+        size_t total = 0;
+        {
+            OggVorbisDecoder dec;
+            bool ok = false;
+            const TremorAllocs counts = count_tremor_allocs(dec, file, ok);
+            CHECK(ok);
+            total = counts.persistent + counts.transient;
         }
-        CHECK(outputs_equal(ref, out));
-        left_out++;
+
+        // Fail every allocation from the k-th on, from the last one back to the first
+        // that decoding needs
+        size_t left_out = 0;
+        for (size_t k = total; k > 0; k--) {
+            OggVorbisDecoder dec;
+            g_tremor_fail_in = static_cast<long>(k);
+            const DecodeOutput out = decode_file(dec, file);
+            g_tremor_fail_in = 0;
+            g_tremor_failing = false;
+            if (out.errored) {
+                break;
+            }
+            CHECK(outputs_equal(ref, out));
+            left_out++;
+        }
+        // At least one residue value book has a table
+        CHECK(left_out > 0);
     }
-    // This stream has several residue value books, each with a table of its own
-    CHECK(left_out > 1);
     return true;
 }
 
@@ -1381,6 +1384,24 @@ static bool test_wide_lookup_values() {
     return true;
 }
 
+static bool test_wide_vector() {
+    // A residue book of 40 values per codeword, which the decoder dequantizes in
+    // pieces. craft_wide_vector.py codes the same residue one value at a time as the
+    // reference.
+    DecodeOutput out = reference_decode("wide_vector.ogg");
+    DecodeOutput ref = reference_decode("wide_vector_ref.ogg");
+    CHECK(!out.errored);
+    CHECK(!ref.errored);
+    CHECK(out.eos);
+    int peak = 0;
+    for (int16_t s : ref.pcm) {
+        peak = std::max(peak, std::abs(static_cast<int>(s)));
+    }
+    CHECK(peak > 1000);
+    CHECK(outputs_equal(out, ref));
+    return true;
+}
+
 // ============================================================================
 // Partial output
 // ============================================================================
@@ -1870,6 +1891,7 @@ static const TestCase TESTS[] = {
     {"packet_blocksize_mode_width", test_packet_blocksize_mode_width},
     {"zero_lookup_values", test_zero_lookup_values},
     {"wide_lookup_values", test_wide_lookup_values},
+    {"wide_vector", test_wide_vector},
     {"partial_output_native", test_partial_output_native},
     {"partial_output_varying_buffer", test_partial_output_varying_buffer},
     {"partial_output_downmix_selection", test_partial_output_downmix_selection},

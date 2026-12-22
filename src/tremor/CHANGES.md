@@ -167,12 +167,12 @@ commits `28965ede` and `a629068d`):
 - **`dec_type 3` index bound**: `decode_map_apply` rejects
   `entry >= used_entries` before using the entry as an index into the packed
   `q_val` array. Types 1 and 2 use the entry as packed bits, not an index.
-- **Decode-path vector scratch off the stack**: the per-vector `v` scratch in
-  `vorbis_book_decodevs_add`, `vorbis_book_decodev_add`,
-  `vorbis_book_decodev_set`, and `vorbis_book_decodevv_add` is a fixed
-  32-value stack buffer (`DECODE_VEC_STACK`; real encoders emit `dim <= 8`)
-  with a checked heap fallback freed on all paths, instead of
-  `alloca(4*dim)` (`dim` can reach 65535 from a crafted book).
+- **Fixed decode-path vector scratch**: `vorbis_book_decodevs_add`,
+  `vorbis_book_decodev_add`, `vorbis_book_decodev_set`, and
+  `vorbis_book_decodevv_add` dequantize a vector in pieces of up to 32 values
+  (`DECODE_VEC_PIECE`) on the stack, instead of using `alloca(4*dim)` (`dim`
+  can reach 65535 from a crafted book). Decoding therefore never allocates.
+  Real encoders emit `dim <= 8`, which is one piece.
 - **Tree-walk fall-off forces end-of-packet**: when
   `decode_packed_entry_number` uses all `dec_maxlength` bits without reaching
   a leaf it calls `oggpack_seteop` rather than relying on the trailing
