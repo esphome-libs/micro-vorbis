@@ -86,7 +86,7 @@ Other decoders built from Tremor or libogg, such as Espressif's `esp_audio_codec
 Upstream master unpacks codebooks in two steps: a heap `static_codebook` first, then a `codebook` with a precomputed `valuelist` and first-table acceleration. The fork instead uses the lowmem-branch design, because codebooks dominate the decoder's long-lived heap footprint:
 
 - `vorbis_book_unpack` parses the header and builds the final decode structures in a single pass; `static_codebook` and `sharedbook.c` are gone, and the bitstream `lengthlist` exists only transiently during unpack
-- The Huffman tree is a packed `dec_table` with per-book node size (1/2/4 bytes), decoded by a tree walk; there are no first-table acceleration arrays
+- The Huffman tree is a packed `dec_table` with per-book node size (1/2/4 bytes), decoded by a tree walk. There is no counterpart to master's `dec_firsttable`; only residue value books get a small lookup table (see [Performance](#performance))
 - There is no precomputed `valuelist`; quantized values are dequantized on the fly during residue decode from `q_min`/`q_del`/`q_bits`/`q_pack` computed once at unpack
 
 ### Lowmem Synthesis Subsystem
@@ -131,6 +131,7 @@ The lowmem branch trusts the bitstream in places where a crafted setup packet ca
 ### Performance
 
 - **Hoisted dequantization invariants**: upstream lowmem recomputes the add/shift/mask constants for every decoded vector. The fork splits this into `decode_map_ctx_init` (once per `vorbis_book_decodev*` call; also where the shift validation lives) and `decode_map_apply` (the per-vector hot path), with the byte-vs-short branch hoisted out of the inner loop
+- **Packed-value residue path** (`codebook.c`): residue books with values packed in the leaf decode in `_add_packed`, one loop that keeps the bit position in a register and adds `add + q*del` straight to the output planes. A 64-entry table per such book (`packed_first`, 256 bytes in the book heap) resolves codewords of up to 6 bits without a tree walk. The last words of a packet, and all other books, use `decode_map_apply`
 - **Inlined arena helpers**: block-arena alloc/reset are `static inline` rather than upstream's extern functions
 
 ### Portability and Housekeeping
@@ -141,7 +142,7 @@ The lowmem branch trusts the bitstream in places where a crafted setup packet ca
 
 Built on Xtensa targets (ESP32 / ESP32-S2 / ESP32-S3). The assembly paths are guarded by the compiler-defined `#ifdef __XTENSA__`:
 
-- **Funnel-shift bit reads** (`tremor/bitwise.c`): `oggpack_read` and `oggpack_look` use two aligned 32-bit loads plus the `SRC` funnel-shift instruction on the fast path (`endbyte < storage - 7`), replacing upstream's cascading if-chain of byte loads. The `- 7` margin (vs the scalar path's `- 4`) keeps the fast path's read of up to `ptr + 7` within `storage - 1`
+- **Funnel-shift bit reads** (`tremor/bitwise.c`, `tremor/codebook.c`): `oggpack_read`, `oggpack_look`, and the residue path's `_packed_look` use two aligned 32-bit loads plus the `SRC` funnel-shift instruction, in `bitwise.c` on the fast path (`endbyte < storage - 7`), replacing upstream's cascading if-chain of byte loads. The `- 7` margin (vs the scalar path's `- 4`) keeps the fast path's read of up to `ptr + 7` within `storage - 1`
 - **Saturating clip** (`ogg_vorbis_decoder.cpp`): `clip_to_16()` uses the `clamps` instruction for single-cycle 16-bit saturation
 
 ## References

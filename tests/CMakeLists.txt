@@ -64,7 +64,8 @@ target_compile_options(test_ogg_vorbis_decoder PRIVATE
 # stereo_44100.ogg with a lowered first audio granule; regenerate it with
 # craft_start_trim.py after stereo_44100.ogg changes. The zero_*_lookup*.ogg
 # streams use codebook lookup values of 0.0 that no encoder writes; regenerate
-# them with craft_zero_lookup.py.
+# them with craft_zero_lookup.py. The wide*_lookup*.ogg streams use residue values
+# wider than any encoder writes; regenerate them with craft_wide_lookup.py.
 set(TEST_DATA_DIR ${CMAKE_CURRENT_SOURCE_DIR}/data)
 foreach(fixture
     mono_44100.ogg
@@ -83,7 +84,10 @@ foreach(fixture
     zero_min_lookup.ogg
     zero_min_lookup_ref.ogg
     zero_delta_lookup.ogg
-    zero_delta_lookup_ref.ogg)
+    zero_delta_lookup_ref.ogg
+    wide_lookup.ogg
+    wider_lookup.ogg
+    wide_lookup_ref.ogg)
     if(NOT EXISTS ${TEST_DATA_DIR}/${fixture})
         message(FATAL_ERROR "Test fixture missing: ${fixture}; run generate_test_data.sh first")
     endif()
@@ -121,6 +125,7 @@ set(DECODER_TESTS
     out_of_range_mode_rejected
     packet_blocksize_mode_width
     zero_lookup_values
+    wide_lookup_values
     partial_output_native
     partial_output_varying_buffer
     partial_output_downmix_selection

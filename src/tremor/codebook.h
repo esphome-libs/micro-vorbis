@@ -54,9 +54,10 @@ typedef struct codebook{
   void       *q_val;
 
   /* microVorbis: packed-value residue path (see _add_packed in codebook.c).
-     When packed_ok is set, a value q dequantizes to packed_add+q*packed_del,
-     modulo 2^32, at point RESIDUE_POINT. */
-  int          packed_ok;
+     packed_first is the first-level lookup table, or NULL if the book does not
+     take this path. A value q dequantizes to packed_add+q*packed_del, modulo
+     2^32, at point RESIDUE_POINT. */
+  ogg_uint32_t *packed_first;
   ogg_uint32_t packed_add;
   ogg_uint32_t packed_del;
 

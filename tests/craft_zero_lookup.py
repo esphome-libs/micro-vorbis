@@ -103,14 +103,16 @@ def comment_header():
     return w.bytes()
 
 
-def setup_header(value_min, value_delta):
+def setup_header(value_min, value_delta, vectors=None, value_bits=VALUE_BITS):
+    """vectors: the value book's explicit vectors (lookup type 2), one per entry;
+    None for the default dimension-1 lattice (lookup type 1)."""
     w = BitWriter()
     w.w(0x05, 8)
     for c in b"vorbis":
         w.w(c, 8)
 
     # Codebooks: 0 = residue classbook (2 entries, length 1, no lookup),
-    # 1 = residue value book (16 entries, length 4, lookup 1, dimension 1)
+    # 1 = residue value book, all codewords the same length
     w.w(1, 8)
     w.w(0x564342, 24)
     w.w(1, 16)
@@ -121,21 +123,22 @@ def setup_header(value_min, value_delta):
     w.w(0, 5)
     w.w(0, 4)
 
-    entries = 1 << VALUE_BITS
+    entries = len(vectors) if vectors else 1 << VALUE_BITS
     w.w(0x564342, 24)
-    w.w(1, 16)  # dimension
+    w.w(len(vectors[0]) if vectors else 1, 16)  # dimension
     w.w(entries, 24)
     w.w(0, 1)  # not ordered
     w.w(0, 1)  # not sparse
     for _ in range(entries):
-        w.w(VALUE_BITS - 1, 5)
-    w.w(1, 4)  # lookup type 1
+        w.w(ilog(entries - 1) - 1, 5)
+    w.w(2 if vectors else 1, 4)  # lookup type
     w.w(vorbis_float(value_min), 32)
     w.w(vorbis_float(value_delta), 32)
-    w.w(VALUE_BITS - 1, 4)  # value bits - 1
+    w.w(value_bits - 1, 4)
     w.w(0, 1)  # not sequence_p
-    for v in range(entries):  # quantvals == entries for dimension 1
-        w.w(v, VALUE_BITS)
+    for vector in vectors or [(v,) for v in range(entries)]:
+        for v in vector:
+            w.w(v, value_bits)
 
     # Time domain transforms: one placeholder
     w.w(0, 6)
@@ -188,7 +191,7 @@ def setup_header(value_min, value_delta):
     return w.bytes()
 
 
-def audio_packet(y0, y1, entries):
+def audio_packet(y0, y1, entries, code_bits):
     w = BitWriter()
     w.w(0, 1)  # audio
     # one mode: 0 mode bits; long block: previous and next window flags
@@ -198,11 +201,12 @@ def audio_packet(y0, y1, entries):
     w.w(y0, 8)
     w.w(y1, 8)
     # Residue 1, pass 0: per partition, the classword (entry 0, code '0'),
-    # then 16 value book entries
+    # then the value book entries for its 16 values
+    per_partition = len(entries) // (N_HALF // 16)
     for p in range(N_HALF // 16):
         w.code(0, 1)
-        for e in entries[p * 16:(p + 1) * 16]:
-            w.code(e, VALUE_BITS)
+        for e in entries[p * per_partition:(p + 1) * per_partition]:
+            w.code(e, code_bits)
     return w.bytes()
 
 
@@ -237,10 +241,12 @@ def ogg_page(packets, seq, granule, bos=False, eos=False):
     return bytes(page)
 
 
-def write_stream(path, value_min, value_delta, packet_entries, floors):
+def write_stream(path, value_min, value_delta, packet_entries, floors, **book):
     pages = [ogg_page([id_header()], 0, 0, bos=True)]
-    pages.append(ogg_page([comment_header(), setup_header(value_min, value_delta)], 1, 0))
-    audio = [audio_packet(y0, y1, e) for (y0, y1), e in zip(floors, packet_entries)]
+    pages.append(ogg_page([comment_header(), setup_header(value_min, value_delta, **book)], 1, 0))
+    vectors = book.get("vectors")
+    code_bits = ilog(len(vectors) - 1) if vectors else VALUE_BITS
+    audio = [audio_packet(y0, y1, e, code_bits) for (y0, y1), e in zip(floors, packet_entries)]
     seq = 2
     for start in range(0, len(audio), 8):
         group = audio[start:start + 8]

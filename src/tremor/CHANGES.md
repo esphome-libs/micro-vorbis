@@ -85,17 +85,18 @@ from lowmem's chained-buffer reader.
 
 `codebook.h` is lowmem's (the `codebook` struct with `dec_table`,
 `dec_nodeb`, `dec_leafw`, `dec_maxlength`, `q_min`/`q_del`/`q_bits`/`q_pack`,
-`dec_type`). `codebook.c` is lowmem's design with the hardening and
-performance changes listed below.
+`dec_type`) plus the `packed_*` fields of the residue path. `codebook.c` is
+lowmem's design with the hardening and performance changes listed below.
 
 - `vorbis_book_unpack` parses the codebook header and builds the final decode
   structures in one pass. There is no `static_codebook`, no `sharedbook.c`,
   and the bitstream `lengthlist` exists only transiently during unpack.
 - The Huffman tree is a packed `dec_table` with a per-book node size
   (`dec_nodeb`: 1/2/4 bytes) and leaf width (`dec_leafw`), decoded by a
-  tree walk in `decode_packed_entry_number`. There is no first-table
-  acceleration and no precomputed `valuelist`; values are dequantized on the
-  fly (`dec_type` 1/2/3) from constants computed once at unpack.
+  tree walk in `decode_packed_entry_number`. Only residue value books have a
+  lookup table in front of it (see "Packed-value residue path" below). There
+  is no precomputed `valuelist`; values are dequantized on the fly
+  (`dec_type` 1/2/3) from constants computed once at unpack.
 - `codec_internal.h` holds a single heap-allocated `codebook *book_param`
   flat array (allocated in `_vorbis_unpack_books`, `info.c`) instead of
   master's `static_codebook *book_param[256]` plus `codebook *fullbooks`.
@@ -203,12 +204,18 @@ commits `28965ede` and `a629068d`):
   variants for one plane, two planes, and any channel count. Codewords within
   the last words of the packet, and any without a leaf, go through
   `decode_map_apply` as before, so end-of-packet behavior is unchanged.
-  Output is bit-identical.
+  A 64-entry first-level table per such book (256 bytes, from the book heap)
+  resolves codewords of up to 6 bits in one load; longer ones continue the
+  tree walk from the node it gives. Books with more than 28 bits of values per
+  vector get no table and use the general path. Output is bit-identical, with
+  one exception where `long` is 32 bits: the general path takes a 32-bit
+  codeword ending in a 1 for the end of the packet, and this one decodes it.
+  No known encoder writes residue codewords that long.
 - **Unused residue stages are skipped** (`res012.c`): the first stage records
   which stages the packet's partitions use, and later stages none of them use
   are not scanned.
-- **Codebook-specific memory placement**: `book_param`, `dec_table`, and
-  `q_val` come from the `vorbis_info` book heap (see Setup heaps below),
+- **Codebook-specific memory placement**: `book_param`, `dec_table`, `q_val`,
+  and `packed_first` come from the `vorbis_info` book heap (see Setup heaps below),
   whose blocks are allocated through `_ogg_codebook_malloc`, which on ESP-IDF
   carries a separate Kconfig placement policy defaulting to prefer-internal
   RAM (decode tables are accessed with random-access patterns on the hot
@@ -375,7 +382,7 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
   instead of individual allocations. `info_heap` serves `codec_setup` and
   the mode, mapping, floor, and residue structs and arrays
   (`_vorbis_info_alloc`/`_calloc`, general placement); `book_heap` serves
-  `book_param`, `dec_table`, and `q_val` (`_vorbis_book_alloc`/`_calloc`,
+  `book_param`, `dec_table`, `q_val`, and `packed_first` (`_vorbis_book_alloc`/`_calloc`,
   codebook placement). The setup size is not known before the header is
   parsed, so an allocation bumps the heap's chunk when it fits and otherwise
   gets its own block of exactly its size. Nothing is freed on its own:
@@ -631,7 +638,7 @@ lowmem's too, but hosted in master's `block.c`/`synthesis.c` and master's
 | `CHANGES.md` | New: this document |
 | `COPYING` | Upstream license text; header gains Tremor and libogg attribution lines |
 | `registry.{c,h}`, `lsp_lookup.h`, `mdct_lookup.h`, `window_lookup.h` | Byte-identical to master |
-| `codebook.h` | Lowmem's, apart from the include path and `vorbis_book_unpack`'s `vorbis_info *` parameter (for the unpack scratch) |
+| `codebook.h` | Lowmem's, apart from the include path and `vorbis_book_unpack`'s `vorbis_info *` parameter (for the unpack scratch), the `packed_*` fields, and `RESIDUE_POINT` |
 | `codebook.c` | Lowmem's design plus the hardening, performance, and UB changes above; unpack scratch in `vorbis_info::book_scratch`; codebook tables from the book heap |
 | `codec_internal.h` | Master's, with a single heap `codebook *book_param`, the eight setup tables as right-sized pointers under `VI_SETUP_MAX`, and the setup-heap allocator declarations |
 | `mdct.c` | Lowmem's half-block transform plus `mdct_shift_right`/`mdct_unroll_lap`; two fixes vs lowmem; raw s7.24 output; `const LOOKUP_T *` table pointers |

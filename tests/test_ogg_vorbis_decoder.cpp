@@ -1326,6 +1326,26 @@ static bool test_zero_lookup_values() {
     return true;
 }
 
+static bool test_wide_lookup_values() {
+    // Residue books whose packed values leave little or no room beside them in the
+    // decoder's first-level table. craft_wide_lookup.py codes the same values with a
+    // narrow book as the reference.
+    DecodeOutput ref = reference_decode("wide_lookup_ref.ogg");
+    CHECK(!ref.errored);
+    int peak = 0;
+    for (int16_t s : ref.pcm) {
+        peak = std::max(peak, std::abs(static_cast<int>(s)));
+    }
+    CHECK(peak > 1000);
+    for (const char* file : {"wide_lookup.ogg", "wider_lookup.ogg"}) {
+        DecodeOutput out = reference_decode(file);
+        CHECK(!out.errored);
+        CHECK(out.eos);
+        CHECK(outputs_equal(out, ref));
+    }
+    return true;
+}
+
 // ============================================================================
 // Partial output
 // ============================================================================
@@ -1813,6 +1833,7 @@ static const TestCase TESTS[] = {
     {"out_of_range_mode_rejected", test_out_of_range_mode_rejected},
     {"packet_blocksize_mode_width", test_packet_blocksize_mode_width},
     {"zero_lookup_values", test_zero_lookup_values},
+    {"wide_lookup_values", test_wide_lookup_values},
     {"partial_output_native", test_partial_output_native},
     {"partial_output_varying_buffer", test_partial_output_varying_buffer},
     {"partial_output_downmix_selection", test_partial_output_downmix_selection},
